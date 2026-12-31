@@ -4,7 +4,7 @@ Four-day build plan for the full 70-page AI Mill PRD v1.0, including the student
 
 **Deadline assumed: January 3, 2027 at 11:59 p.m. IST.** The four implementation days are December 31 through January 3. December 30 is for planning. Target a feature freeze by 3 p.m. and a verified handoff by 9 p.m. on January 3.
 
-## Run the shared foundation
+## Run the foundation and admissions workspace
 
 [Local setup, test accounts, and deployment](docs/phase-01-foundation-admissions/foundation-setup.md)
 

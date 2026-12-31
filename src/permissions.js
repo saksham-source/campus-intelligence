@@ -9,11 +9,12 @@ const admissions = [
 const services = ['bookings.request', 'service_requests.create'];
 
 export const roles = Object.freeze(Object.fromEntries(Object.entries({
-  system_admin: ['users.manage', 'audit.read', 'system.jobs', 'masters.manage', 'settings.apply', 'structure.read'],
+  system_admin: ['users.manage', 'audit.read', 'system.jobs', 'masters.manage', 'rules.propose', 'settings.apply', 'structure.read'],
   admissions: [...admissions, 'structure.read', ...services],
   admissions_head: [...admissions, 'structure.read', 'admissions.export', ...services],
   registrar: ['structure.read', 'admissions.read', 'admissions.files', 'admissions.approve', 'admissions.export',
-    'admissions.jobs', 'admissions.history', 'admissions.guardian_contact', 'applications.review', 'offers.decide', 'documents.review',
+    'admissions.jobs', 'admissions.history', 'admissions.guardian_contact', 'applications.review', 'applications.reject',
+    'retention.read', 'retention.manage', 'rules.approve', 'offers.decide', 'documents.review',
     'timetable.check', 'timetable.approve', 'timetable.publish', 'policies.approve',
     'reports.admissions.aggregate', 'reports.collection.aggregate', ...services],
   accounts: ['structure.read', 'accounts.read', 'accounts.write', 'accounts.files', 'accounts.jobs',
@@ -27,13 +28,13 @@ export const roles = Object.freeze(Object.fromEntries(Object.entries({
   teacher: ['structure.read', 'timetable.teacher.read', 'availability.own.manage', 'timetable_changes.own.request', ...services],
   campus_admin: ['structure.read', 'bookings.approve', 'service_requests.assign', ...services],
   placement: ['structure.read', 'openings.create', 'placement_students.read', 'shortlists.propose', ...services],
-  applicant: ['applications.own.create', 'applications.own.read', 'applications.own.upload'],
+  applicant: ['applications.own.create', 'applications.own.read', 'applications.own.edit', 'applications.own.upload'],
   student: ['applications.own.read', 'applications.own.upload', 'fees.own.read', 'consent.own.manage',
     'timetable.student.read', 'gateway.own.start', ...services],
   guardian: ['notices.linked.read', 'notices.linked.reply', 'fees.linked.read', 'consent.linked.manage', 'gateway.linked.start']
 }).map(([role, permissions]) => [role, Object.freeze(permissions)])));
 
-const organizationActions = new Set(['users.manage', 'audit.read', 'system.jobs', 'masters.manage', 'settings.apply']);
+const organizationActions = new Set(['users.manage', 'audit.read', 'system.jobs', 'masters.manage', 'rules.propose', 'rules.approve', 'settings.apply']);
 
 // These facts come from the authenticated session and the owning module's current database state.
 const mobile = ctx => Boolean(ctx.actorId && ctx.verifiedMobileUserId === ctx.actorId);
@@ -50,6 +51,7 @@ const independentDecision = (ctx, row) => Boolean(ctx.actorId && row.approver_id
 const conditions = new Map(Object.entries({
   'applications.own.create': mobile,
   'applications.own.read': ownApplication,
+  'applications.own.edit': ownApplication,
   'applications.own.upload': ownApplication,
   'fees.own.read': enrolledStudent,
   'consent.own.manage': enrolledStudent,

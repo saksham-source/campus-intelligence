@@ -1,6 +1,6 @@
 export const auditHistoryColumns = `e.id,e.actor_id,e.occurred_at,e.action,e.object_type,e.object_id,e.request_id,
   CASE WHEN e.changes='{}'::jsonb THEN '{}'::jsonb ELSE '{"redacted":true}'::jsonb END AS changes,
-  CASE WHEN e.action='record.exported' AND e.purpose IN
+  CASE WHEN e.action IN ('record.exported','report.admissions_exported','report.student_campuses_exported') AND e.purpose IN
     ('Admissions operations','Finance reconciliation','Management review','Compliance review')
     THEN e.purpose END AS purpose`;
 

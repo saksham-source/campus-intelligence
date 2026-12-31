@@ -80,7 +80,7 @@ function maskChange(body) {
   return Object.fromEntries(Object.keys(body).map(key => [key, { before: '[masked]', after: '[masked]' }]));
 }
 
-function csvText(value) {
+export function csvText(value) {
   let text = String(value ?? '');
   if (/^\s*[=+\-@\t\r\n＝＋－＠]/u.test(text)) text = "'" + text;
   return '"' + text.replaceAll('"', '""') + '"';

@@ -8,6 +8,8 @@ export function connect(connectionString, { production, DATABASE_CA, max = 10 } 
   }
   const pool = new pg.Pool({
     connectionString: url.toString(), max, connectionTimeoutMillis: 4000,
+    types: { getTypeParser: (oid, format) => oid === 1082 && format !== 'binary'
+      ? value => value : pg.types.getTypeParser(oid, format) },
     options: '-c timezone=UTC -c statement_timeout=12000 -c idle_in_transaction_session_timeout=20000',
     ...(production && { ssl: { rejectUnauthorized: true, ...(DATABASE_CA && { ca: DATABASE_CA }) } })
   });

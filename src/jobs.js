@@ -89,10 +89,15 @@ export function jobRoutes(router, secure) {
       FROM jobs j JOIN outbox o ON (j.organization_id,j.event_id)=(o.organization_id,o.id) WHERE j.id=$1`, [id]);
     if (!reference) throw missing('job', id);
     const scope = jobScope(ctx, reference);
-    requirePermission(ctx, reference.office === 'system' ? 'system.jobs' : reference.office + '.write',
-      { type: 'job', id, scope });
+    let retryCapability = reference.office === 'system' ? 'system.jobs' : reference.office + '.write';
+    if (reference.event_type === 'file.delete' && await one(db,'SELECT job_id FROM deletion_request_files WHERE job_id=$1',[id])) {
+      retryCapability = 'retention.manage';
+    }
+    requirePermission(ctx,retryCapability,{ type:'job',id,scope });
     if (reference.event_type === 'file.store') {
-      const file = await one(db, "SELECT id FROM private_files WHERE id=$1 AND status='failed' FOR UPDATE", [reference.object_id]);
+      const file = await one(db, `SELECT f.id FROM private_files f WHERE f.id=$1 AND f.status='failed' AND (f.record_id IS NOT NULL OR EXISTS (
+        SELECT FROM application_documents d JOIN applications a ON a.id=d.application_id
+        WHERE d.file_id=f.id AND d.replaced_at IS NULL AND a.status IN ('draft','submitted','in_review'))) FOR UPDATE OF f`, [reference.object_id]);
       if (!file) throw new Problem(409, 'JOB_NOT_RETRYABLE', 'This upload can no longer be retried.');
       await db.query(`UPDATE private_files SET status='pending',version=version+1,
         updated_at=clock_timestamp(),updated_by=$2 WHERE id=$1`, [file.id,ctx.actorId]);
@@ -146,6 +151,16 @@ async function finish(db, ctx, job, error) {
   }
   if (job.event_type === 'file.delete' && !error) {
     await audit(db, ctx, 'file.object_deleted', 'private_file', job.object_id, { changes: { job_id: job.id } });
+    const deletion = await one(db, `SELECT q.id FROM deletion_requests q JOIN deletion_request_files f
+      ON f.request_id=q.id WHERE f.job_id=$1 FOR UPDATE OF q`, [job.id]);
+    if (deletion) {
+      const finished = await one(db, `UPDATE deletion_requests q SET completed_at=clock_timestamp(),version=version+1,
+        updated_by=$2,updated_at=clock_timestamp() WHERE q.id=$1 AND completed_at IS NULL AND NOT EXISTS (
+          SELECT FROM deletion_request_files f JOIN jobs j ON j.id=f.job_id WHERE f.request_id=q.id AND j.status<>'succeeded')
+        RETURNING id,object_id,kind,retained`, [deletion.id,ctx.actorId]);
+      if (finished) await audit(db,ctx,'retention.completed','deletion_request',finished.id,
+        { changes:{ object_id:finished.object_id,kind:finished.kind,retained:finished.retained } });
+    }
   }
   if (status === 'failed') {
     const recovery = code === 'FILE_REJECTED' ? 'Ask the record owner for a safe replacement file.' : policy.recovery;
@@ -175,6 +190,7 @@ export function makeWorker({ pool, adapters, report = () => {} }) {
         for (const event of pending) await dispatch(db, event, ctx.actorId);
         if (clean) {
           await db.query("DELETE FROM sessions WHERE expires_at < clock_timestamp()-interval '1 day'");
+          await db.query('DELETE FROM mobile_challenges WHERE expires_at < clock_timestamp()');
           await db.query('DELETE FROM invitations WHERE expires_at < clock_timestamp()');
           await db.query("DELETE FROM login_attempts WHERE touched_at < clock_timestamp()-interval '1 day'");
           await db.query("DELETE FROM request_limits WHERE touched_at < clock_timestamp()-interval '1 day'");

@@ -1,3 +1,5 @@
+import { admissionsUI } from './admissions.js';
+
 const $ = selector => document.querySelector(selector);
 const view = $('#content');
 const feedback = $('#feedback');
@@ -5,7 +7,9 @@ const authStatus = $('#auth-status');
 const app = { user: null, challenge: null, invitation: null, tab: null, record: null, sequence: 0, fieldSequence: 0 };
 const labels = {
   admissions: 'Admissions', accounts: 'Accounts', approvals: 'Approvals', jobs: 'Jobs and alerts',
-  users: 'Staff accounts', audit: 'Audit history', overview: 'Overview'
+  users: 'Staff accounts', audit: 'Audit history', overview: 'Overview',
+  enquiries: 'Enquiries', applications: 'Applications', 'my-applications': 'My applications',
+  masters: 'Campus masters', rules: 'Approved settings', reports: 'Campus reports', retention: 'Records retention'
 };
 const roleNames = {
   system_admin: 'System administrator', admissions: 'Admissions officer', admissions_head: 'Admissions head',
@@ -19,7 +23,7 @@ function element(tag, attributes = {}, ...children) {
   for (const [name, value] of Object.entries(attributes)) {
     if (value !== undefined && value !== null) node.setAttribute(name, value);
   }
-  node.append(...children.flat().filter(child => child !== null && child !== undefined));
+  node.append(...children.flat(Infinity).filter(child => child !== null && child !== undefined && child !== false));
   return node;
 }
 
@@ -50,7 +54,7 @@ async function api(path, { method = 'GET', data, bytes, version, key, challenge 
     throw error;
   }
   if (response.status === 204) return;
-  if (response.headers.get('Content-Type')?.startsWith('text/csv')) return response.blob();
+  if (/^(text\/csv|image\/|application\/pdf)/.test(response.headers.get('Content-Type') ?? '')) return response.blob();
   return response.json();
 }
 
@@ -66,14 +70,34 @@ function readForm(form) {
 function submitForm(form, task, area = feedback) {
   form.addEventListener('submit', async event => {
     event.preventDefault();
-    const submit = form.querySelector('[type=submit]');
-    submit.disabled = true;
+    if (form.getAttribute('aria-busy') === 'true') return;
+    const buttons = [...form.querySelectorAll('[type=submit]:not([disabled])')];
+    form.setAttribute('aria-busy','true');
+    buttons.forEach(button => { button.disabled = true; });
+    for (const input of form.querySelectorAll('[aria-invalid=true]')) {
+      input.removeAttribute('aria-invalid');
+      const description = (input.getAttribute('aria-describedby') ?? '').split(' ').filter(id => id !== area.id).join(' ');
+      if (description) input.setAttribute('aria-describedby',description);
+      else input.removeAttribute('aria-describedby');
+    }
     notice('', false, area);
     try { await task(readForm(form), form); }
     catch (error) {
-      const fields = Object.keys(error.fields ?? {}).filter(field => field !== 'version').join(', ');
-      notice(error.message + (fields ? ' Check ' + fields.replaceAll('_', ' ') + '.' : ''), true, area);
-    } finally { submit.disabled = false; }
+      const fields = Object.keys(error.fields ?? {}).filter(field => field !== 'version');
+      let first;
+      for (const field of fields) {
+        const input = form.elements.namedItem(field.split('.').at(-1));
+        if (!(input instanceof HTMLElement)) continue;
+        input.setAttribute('aria-invalid','true');
+        if (area.id) input.setAttribute('aria-describedby',[input.getAttribute('aria-describedby'),area.id].filter(Boolean).join(' '));
+        first ??= input;
+      }
+      notice(error.message + (fields.length ? ' Check ' + fields.join(', ').replaceAll('_',' ') + '.' : ''),true,area);
+      first?.focus();
+    } finally {
+      form.removeAttribute('aria-busy');
+      buttons.forEach(button => { button.disabled = false; });
+    }
   });
   return form;
 }
@@ -425,8 +449,17 @@ async function loadAudit() {
   return list;
 }
 
+const admissionsScreens = admissionsUI({
+  api, element, notice, field, select, submitForm, submitButton, panel, empty, action, state, entry, appendPages,
+  has, navigate, currentUser: () => app.user, prepareChallenge, showWorkspace
+});
+
 function possibleTabs() {
   return [
+    has('applications.own.read') && 'my-applications',
+    has('enquiries.manage') && 'enquiries', has('admissions.read') && 'applications',
+    has('reports.admissions.aggregate') && 'reports', has('retention.read') && 'retention',
+    has('masters.manage') && 'masters', (has('rules.propose') || has('rules.approve')) && 'rules',
     has('admissions.read') && 'admissions', has('accounts.read') && 'accounts',
     (has('admissions.approve') || has('accounts.approve')) && 'approvals',
     (has('system.jobs') || has('admissions.jobs') || has('accounts.jobs')) && 'jobs',
@@ -444,11 +477,12 @@ async function navigate(tab, record = null, focus = false) {
     if (link.hash === '#' + tab) link.setAttribute('aria-current','page');
     else link.removeAttribute('aria-current');
   }
+  view.setAttribute('aria-busy','true');
   view.replaceChildren(empty('Loading…'));
   try {
-    const loaders = { approvals: loadApprovals, jobs: loadJobs, users: loadUsers, audit: loadAudit };
+    const loaders = { approvals:loadApprovals,jobs:loadJobs,users:loadUsers,audit:loadAudit,...admissionsScreens };
     const content = tab === 'overview' ? panel('Your access', empty('Your current roles have no office work in this workspace.'))
-      : ['admissions','accounts'].includes(tab) ? await (record ? loadRecord(tab, record) : loadOffice(tab)) : await loaders[tab]();
+      : ['admissions','accounts'].includes(tab) ? await (record ? loadRecord(tab, record) : loadOffice(tab)) : await loaders[tab](record);
     if (sequence !== app.sequence || !app.user) return;
     view.replaceChildren(content);
     if (focus) $('#page-title').focus();
@@ -456,6 +490,8 @@ async function navigate(tab, record = null, focus = false) {
     if (sequence !== app.sequence || !app.user) return;
     view.replaceChildren(action('Try again', () => navigate(tab, record, focus)));
     notice(error.message, true);
+  } finally {
+    if (sequence === app.sequence) view.removeAttribute('aria-busy');
   }
 }
 
@@ -468,6 +504,11 @@ function showSignIn(message = '') {
   $('#rail').hidden = true;
   $('#workspace').hidden = true;
   $('#signin').hidden = false;
+  $('#public-admissions').hidden = true;
+  $('#public-admissions').replaceChildren();
+  $('#signin-form').hidden = false;
+  $('#open-public-admissions').hidden = false;
+  $('#invite-form').hidden = true;
   notice(message, false, authStatus);
 }
 
@@ -477,6 +518,8 @@ async function showWorkspace(user) {
   $('#rail').hidden = false;
   $('#workspace').hidden = false;
   $('#signin').hidden = true;
+  $('#public-admissions').replaceChildren();
+  $('#section-label').textContent = user.roles.includes('applicant') ? 'Applicant workspace' : 'Staff workspace';
   $('#organization').textContent = user.organization.name;
   const current = possibleTabs();
   if (!current.length) current.push('overview');
@@ -513,17 +556,39 @@ submitForm($('#invite-form'), async ({ password }, form) => {
   form.reset();
   form.hidden = true;
   $('#signin-form').hidden = false;
+  $('#open-public-admissions').hidden = false;
   notice('Invitation accepted. Sign in to continue.', false, authStatus);
   $('#signin-form [name=organization]').focus();
 }, authStatus);
+
+function showPublicAdmissions() {
+  $('#signin-form').hidden = true;
+  $('#invite-form').hidden = true;
+  $('#open-public-admissions').hidden = true;
+  const area = $('#public-admissions');
+  area.hidden = false;
+  notice('',false,authStatus);
+  history.replaceState(null,'','#apply');
+  admissionsScreens.publicStart(area,() => {
+    history.replaceState(null,'','/');
+    showSignIn();
+    $('#signin-form [name=organization]').focus();
+  },authStatus);
+}
+
+$('#open-public-admissions').addEventListener('click',showPublicAdmissions);
 
 if (location.hash.startsWith('#invite=')) {
   app.invitation = location.hash.slice(8);
   history.replaceState(null, '', '/');
   $('#signin-form').hidden = true;
   $('#invite-form').hidden = false;
+  $('#open-public-admissions').hidden = true;
   $('#invite-form input').focus();
 } else {
   try { await showWorkspace(await api('/me')); }
-  catch (error) { showSignIn(error.code === 'SESSION_REQUIRED' ? '' : error.message); }
+  catch (error) {
+    showSignIn(error.code === 'SESSION_REQUIRED' ? '' : error.message);
+    if (location.hash === '#apply') showPublicAdmissions();
+  }
 }

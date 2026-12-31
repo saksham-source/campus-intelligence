@@ -1,11 +1,13 @@
 import { randomUUID } from 'node:crypto';
 import { connect, one, transaction } from '../src/db.js';
 import { hashPassword } from '../src/security.js';
+import { seedAdmissions } from './seed-admissions.js';
 
-const { MIGRATION_DATABASE_URL, DATABASE_CA, NODE_ENV, DEMO_PASSWORD } = process.env;
+const { MIGRATION_DATABASE_URL, DATABASE_CA, NODE_ENV, DEMO_PASSWORD, SECURITY_KEY } = process.env;
 if (!MIGRATION_DATABASE_URL || !DEMO_PASSWORD || DEMO_PASSWORD.length < 12 || DEMO_PASSWORD.length > 128) {
   throw new Error('Set MIGRATION_DATABASE_URL and a private DEMO_PASSWORD of 12–128 characters.');
 }
+if (!SECURITY_KEY || Buffer.from(SECURITY_KEY,'base64').length !== 32) throw new Error('Set SECURITY_KEY to seed applicant mobile verification.');
 const pool = connect(MIGRATION_DATABASE_URL, { production: NODE_ENV === 'production', DATABASE_CA, max: 1 });
 
 async function seedTenant(slug, name, campusNames, hash) {
@@ -68,6 +70,7 @@ try {
   const hash = await hashPassword(DEMO_PASSWORD);
   await seedTenant('malwa', 'Malwa Institute', ['Main Campus','East Campus'], hash);
   await seedTenant('riverdale', 'Riverdale Training Institute', ['Central Campus'], hash);
+  for (const slug of ['malwa','riverdale']) await seedAdmissions(pool,slug,Buffer.from(SECURITY_KEY,'base64'));
   console.log('Synthetic organizations available: malwa and riverdale.');
 } finally {
   await pool.end();

@@ -1,6 +1,6 @@
 # Shared foundation
 
-The first runnable slice includes staff sign-in, scoped campus records, account administration, approvals, corrections, exports and private files. The sample records exercise the shared workflow. The applicant, eligibility and seat-hold steps belong to the following Phase 1 sections.
+The runnable workspace includes scoped campus masters and reporting, enquiries, applicant drafts, document review, final rejection and retention requests. It also includes the shared staff accounts, office records, approvals, audit and private-file worker. Offer, seat-hold and enrollment workflows are tracked in the remaining phase sections.
 
 ## Run locally
 
@@ -31,6 +31,15 @@ Sign in to organization `malwa` with your seed password and one of these account
 Use organization `riverdale` with `admissions@riverdale.example` to verify the second tenant. The seed command inserts invented data and is safe to run twice. Use it only in demo and test environments.
 
 Run `npm run check` and `npm run audit`. Run `node --env-file=.env.test --test --test-concurrency=1` against a **disposable** database with `NODE_ENV=test`, migrated and seeded first. The test suite uses real PostgreSQL and a file-store fixture. It changes test data and login counters.
+
+## Try the admissions and retention workflows
+
+- Open **Enquire or apply** and enter `malwa`. To sign in as an applicant, enable `DEMO_MOBILE_CODES=true` locally and use `9000000187` or `9000000188`. A one-time code is shown only for pre-seeded synthetic accounts in the local adapter. The January 2027 demo intake follows its configured opening and closing dates.
+- Admissions officers can compare enquiries, join matching records for the same intake, and open the linked draft. The applicant can recover a staff-created draft using the verified mobile, certificate name and birth date. The browser stores only an application reference. Saved personal information is recovered from the server after sign-in.
+- In **Applications**, preview uploaded images alongside the review fields. PDFs can be downloaded from the same checklist. A returned upload includes an explanation and a sample image. When a stored object is confirmed missing or corrupted after retry, an applicant can replace it and staff verifies the replacement independently.
+- Use **Campus masters** as the system administrator to enter programmes, intakes, sections, rooms, departments and courses. Assign teachers to campuses in **Staff accounts**. In **Approved settings**, the administrator records the policy source and effective date, then a registrar records approval separately. Submitted applications keep the approved version IDs and values in their snapshot.
+- As registrar, open **Campus reports** to see both Malwa campuses. The report counts the same student once across campuses. In **Records retention**, record a request and explain what must be preserved. The application keeps the rejection date, audit trail and required financial records. Private file removal is complete when the worker confirms deletion for every file.
+- The 12-month rejected-application period and the 60-month student and 84-month fee periods are synthetic settings. For live use, Phase 4 must verify institution-approved periods, dates, approval evidence, archival and backup policy, and an approved mobile delivery provider. The current delete adapter uses unversioned private storage and treats an S3 delete marker as incomplete removal. [Amazon S3 object version deletion](https://docs.aws.amazon.com/AmazonS3/latest/userguide/DeletingObjectVersions.html)
 
 ## Role enforcement
 

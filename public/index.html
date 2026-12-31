@@ -29,7 +29,7 @@
         <div class="auth-content">
           <form id="signin-form">
             <h1>Sign in</h1>
-            <label>Organization <input name="organization" autocomplete="organization" autocapitalize="none" required pattern="[a-z0-9][a-z0-9-]{0,62}"></label>
+            <label>Organization <input name="organization" autocomplete="organization" autocapitalize="none" required pattern="[a-z0-9][a-z0-9\-]{0,62}"></label>
             <label>Email <input name="email" type="email" autocomplete="username" required maxlength="254"></label>
             <label>Password <input name="password" type="password" autocomplete="current-password" required maxlength="128"></label>
             <button class="primary" type="submit">Sign in</button>
@@ -40,6 +40,8 @@
             <p class="muted">Use at least 12 characters.</p>
             <button class="primary" type="submit">Set password</button>
           </form>
+          <button type="button" class="public-link" id="open-public-admissions">Enquire or apply</button>
+          <div id="public-admissions" hidden></div>
           <p class="feedback" id="auth-status" role="status"></p>
         </div>
       </div>

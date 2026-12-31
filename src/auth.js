@@ -50,7 +50,7 @@ export function challenge(req, res, settings) {
   res.json({ csrf_token: csrfFor(settings, 'challenge', challengeToken) });
 }
 
-function checkChallenge(req, settings) {
+export function checkChallenge(req, settings) {
   rejectOrigin(req, settings);
   const raw = getCookie(req, CHALLENGE_COOKIE);
   if (!secretPattern.test(raw)) throw new Problem(403, 'CSRF_DENIED', 'Refresh and try again.');
@@ -65,15 +65,18 @@ export async function getActiveGrants(db, userId) {
 
 export async function identify(db, session, requestId, lock = false) {
   const user = await one(db, `SELECT u.id,u.name,u.email,u.status,u.auth_epoch,u.department_id,
-    s.auth_epoch AS session_epoch,s.expires_at,s.expires_at > clock_timestamp() AS session_valid,
+    s.auth_epoch AS session_epoch,m.mobile_key AS verified_mobile_key,s.expires_at,s.expires_at > clock_timestamp() AS session_valid,
     o.id AS organization_id,o.name AS organization_name,o.status AS organization_status,
     o.timezone
     FROM sessions s JOIN users u ON (u.organization_id,u.id)=(s.organization_id,s.user_id)
-    JOIN organizations o ON o.id=u.organization_id WHERE s.token_hash=$1
+    JOIN organizations o ON o.id=u.organization_id
+    LEFT JOIN applicant_mobiles m ON (m.organization_id,m.user_id,m.mobile_key)=(s.organization_id,s.user_id,s.verified_mobile_key)
+    WHERE s.token_hash=$1
     ${lock ? 'FOR SHARE OF u' : ''}`, [digest(session.secret)]);
   if (!user) throw unauthenticated();
   const ctx = { organizationId: user.organization_id, actorId: user.id, requestId, user,
-    grants: await getActiveGrants(db, user.id), session };
+    grants: await getActiveGrants(db, user.id), session,
+    verifiedMobileUserId: user.verified_mobile_key ? user.id : null };
   if (user.status !== 'active' || user.organization_status !== 'active'
     || user.auth_epoch !== user.session_epoch || !user.session_valid || ctx.grants.length === 0) {
     const error = unauthenticated();
@@ -110,7 +113,7 @@ export async function chargeUserLimit(db, ctx, bucket) {
   return Boolean(allowance);
 }
 
-async function chargePublic(pool, settings, req, bucket) {
+export async function chargePublic(pool, settings, req, bucket) {
   const identity = keyedDigest(settings, 'public-rate', bucket + ':' + req.ip);
   const allowance = await one(pool, `INSERT INTO campus.public_rate_limits (identity_hash,hits,touched_at)
     VALUES ($1,ARRAY[statement_timestamp()],statement_timestamp())
@@ -214,6 +217,26 @@ export function authRoutes(router, { pool, settings, dummyHash }) {
     if (!activated) throw invalid;
     res.clearCookie(CHALLENGE_COOKIE, cookieSettings).status(204).end();
   });
+}
+
+export async function verifiedMobileSession(db, tenant, user, mobileKey, req, settings) {
+  const secret = token();
+  const session = unpack(tenant.id + '.' + secret);
+  const previous = readSession(req);
+  if (previous?.organizationId === tenant.id) {
+    await db.query('DELETE FROM sessions WHERE token_hash=$1 AND user_id=$2', [digest(previous.secret), user.id]);
+  }
+  await db.query(`INSERT INTO sessions (token_hash,organization_id,user_id,auth_epoch,expires_at,verified_mobile_key)
+    VALUES ($1,$2,$3,$4,clock_timestamp()+interval '10 hours',$5)`, [digest(secret), tenant.id, user.id, user.auth_epoch, mobileKey]);
+  const ctx = await identify(db, session, req.requestId);
+  await audit(db, ctx, 'auth.mobile_verified', 'user', user.id);
+  return { session, view: sessionView(ctx, settings) };
+}
+
+export function sendMobileSession(res, outcome) {
+  res.clearCookie(CHALLENGE_COOKIE, cookieSettings);
+  res.cookie(SESSION_COOKIE, outcome.session.value, { ...cookieSettings, maxAge: TEN_HOURS * 1000 });
+  res.json(outcome.view);
 }
 
 export function registerSessionRoutes(router, secure, settings) {

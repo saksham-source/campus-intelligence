@@ -2,6 +2,13 @@ import { randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import express from 'express';
 import helmet from 'helmet';
+import { publicAdmissionsRoutes } from './admissions-public.js';
+import { applicationRoutes } from './applications.js';
+import { documentRoutes, documentView } from './application-documents.js';
+import { campusMasterRoutes } from './campus-masters.js';
+import { campusReportRoutes } from './campus-reports.js';
+import { enquiryRoutes } from './enquiries.js';
+import { retentionRoutes } from './retention.js';
 import { adminRoutes } from './admin.js';
 import { authRoutes, registerSessionRoutes, secured } from './auth.js';
 import { one } from './db.js';
@@ -59,7 +66,7 @@ export function createApp({ pool, settings, storage, report = () => {}, register
   });
   app.use(helmet({
     contentSecurityPolicy: { directives: { defaultSrc: ["'self'"], scriptSrc: ["'self'"], styleSrc: ["'self'"],
-      imgSrc: ["'self'"], frameAncestors: ["'none'"], upgradeInsecureRequests: settings.production ? [] : null } },
+      imgSrc: ["'self'",'blob:'], frameAncestors: ["'none'"], upgradeInsecureRequests: settings.production ? [] : null } },
     strictTransportSecurity: settings.production ? { maxAge: 31536000, includeSubDomains: true } : false,
     referrerPolicy: { policy: 'no-referrer' }
   }));
@@ -83,7 +90,15 @@ export function createApp({ pool, settings, storage, report = () => {}, register
   adminRoutes(api, secure, settings);
   recordRoutes(api, secure, settings);
   jobRoutes(api, secure);
-  fileRoutes(api, secure, settings, storage, express.raw({ type: () => true, limit: maxFileBytes, inflate: false }));
+  const rawFiles = express.raw({ type: () => true, limit: maxFileBytes, inflate: false });
+  fileRoutes(api, secure, settings, storage, rawFiles);
+  publicAdmissionsRoutes(api, { pool, settings });
+  campusMasterRoutes(api, secure);
+  enquiryRoutes(api, secure, settings);
+  applicationRoutes(api, secure, settings, documentView);
+  documentRoutes(api, secure, settings, storage, rawFiles);
+  campusReportRoutes(api, secure);
+  retentionRoutes(api, secure, settings);
   if (register) register(api, secure);
   api.use((req, res, next) => next(new Problem(404, 'NOT_FOUND', 'This endpoint could not be found.')));
   app.use(express.static(fileURLToPath(new URL('../public/', import.meta.url)), { dotfiles: 'deny', redirect: false }));

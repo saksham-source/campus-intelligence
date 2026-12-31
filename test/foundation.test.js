@@ -17,6 +17,8 @@ const owner = connect(process.env.MIGRATION_DATABASE_URL);
 const stored = new Map();
 const telemetry = [];
 const transient = new Set();
+const readFailures = new Set();
+const deleteFailures = new Set();
 const jobs = { payment: [], accounting: [] };
 const memoryStorage = {
   async probe() {},
@@ -24,7 +26,15 @@ const memoryStorage = {
     if (transient.delete(file.id)) throw new Error('Simulated storage outage with private details');
     stored.set(file.object_key, Buffer.from(data));
   },
-  async remove(file) { stored.delete(file.object_key); },
+  async read(file) {
+    if (readFailures.has(file.object_key)) throw new AdapterFailure('TEMPORARY_UNAVAILABLE');
+    if (!stored.has(file.object_key)) throw new AdapterFailure('FILE_UNAVAILABLE');
+    return stored.get(file.object_key);
+  },
+  async remove(file) {
+    if (deleteFailures.has(file.object_key)) throw new AdapterFailure('TEMPORARY_UNAVAILABLE');
+    stored.delete(file.object_key);
+  },
   async link(file) { return 'https://private-files.example/' + file.object_key + '?opaque=fixture'; }
 };
 const worker = makeWorker({
@@ -119,7 +129,7 @@ before(async () => {
   });
 
   server = createApp({
-    pool, settings, storage: memoryStorage, report: error => telemetry.push(error),
+    pool, settings: { ...settings, DEMO_MOBILE_CODES: true }, storage: memoryStorage, report: error => telemetry.push(error),
     register(router, secure) {
       router.post('/test-ai', secure(async (db, ctx) => {
         const scope = await one(db, `SELECT organization_id,campus_id,id AS department_id
@@ -478,4 +488,356 @@ test('field encryption binds the ciphertext to its organization, record and fiel
   assert.throws(()=>unseal(settings,original,fieldAAD(riverdale.id,record,'guardian_phone')));
   assert.throws(()=>unseal(settings,original,fieldAAD(malwa.id,randomUUID(),'guardian_phone')));
   assert.throws(()=>unseal(settings,original,fieldAAD(malwa.id,record,'bank_reference')));
+});
+
+let mainIntake, eastIntake, durableApplication, firstDocument, currentDocument, replacementKeys;
+const admissionsApp = (client, body) => api(client,'/applications',{ method:'POST',body,key:randomUUID() });
+const docPath = id => '/application-documents/' + id;
+const appPath = id => '/applications/' + id;
+const sampleAddress = { line:'42 Sample Road',city:'Indore',state:'Madhya Pradesh',pin:'452001' };
+const certificateBytes = Buffer.from('%PDF-1.7\nSynthetic certificate');
+
+async function applicant(mobile, organization='malwa') {
+  const client = browser();
+  client.csrf = expect(await api(client,'/auth/csrf'),200).csrf_token;
+  const start = expect(await api(client,'/auth/mobile/start',{ method:'POST',body:{ organization,mobile } }),202);
+  const body = { organization,mobile,challenge_id:start.challenge_id,code:start.demo_code };
+  const otherBrowser = browser();
+  otherBrowser.csrf = expect(await api(otherBrowser,'/auth/csrf'),200).csrf_token;
+  expect(await api(otherBrowser,'/auth/mobile/verify',{ method:'POST',body }),422,'INVALID_CODE');
+  expect(await api(client,'/auth/mobile/verify',{ method:'POST',body:{ ...body,code:body.code === '000000' ? '111111' : '000000' } }),422,'INVALID_CODE');
+  const session = expect(await api(client,'/auth/mobile/verify',{ method:'POST',body }),200);
+  client.id = session.id;
+  client.csrf = session.csrf_token;
+  expect(await api(otherBrowser,'/auth/mobile/verify',{ method:'POST',body }),422,'INVALID_CODE');
+  return client;
+}
+
+async function refreshDraft(client,id) {
+  return expect(await api(client,appPath(id)),200);
+}
+
+test('campus masters, approved rule versions and scoped reports use one tenant-wide student identity',async () => {
+  await pool.query('DELETE FROM campus.public_rate_limits');
+  const admin = await staff('admin');
+  const registrar = await staff('registrar');
+  const west = await staff('admissions');
+  const eastStaff = await staff('admissions-east');
+  const other = await staff('registrar','riverdale');
+  const seeded = expect(await api(admin,'/masters'),200);
+  const room = seeded.rooms.find(row => row.name==='Lab 2' && row.campus_id===main.campus_id);
+  assert.equal(room.capacity,30);
+  assert.ok(seeded.sections.some(row => row.name==='Section A' && row.capacity===60 && row.campus_id===main.campus_id));
+  assert.ok(seeded.sections.some(row => row.name==='Section B' && row.capacity===40 && row.campus_id===main.campus_id));
+
+  await inTenant(malwa,async db => {
+    await db.query(`UPDATE intakes SET opens_on=(now() AT TIME ZONE 'Asia/Kolkata')::date-5,closes_on=(now() AT TIME ZONE 'Asia/Kolkata')::date+5
+      WHERE starts_on>(now() AT TIME ZONE 'Asia/Kolkata')::date+5`);
+    await db.query(`UPDATE intakes SET opens_on=(now() AT TIME ZONE 'Asia/Kolkata')::date-5,closes_on=(now() AT TIME ZONE 'Asia/Kolkata')::date,starts_on=(now() AT TIME ZONE 'Asia/Kolkata')::date
+      WHERE NOT ((now() AT TIME ZONE 'Asia/Kolkata')::date BETWEEN opens_on AND closes_on)`);
+    await db.query(`UPDATE rule_versions SET effective_on=(now() AT TIME ZONE 'Asia/Kolkata')::date-1 WHERE effective_on>(now() AT TIME ZONE 'Asia/Kolkata')::date`);
+  });
+  const mainList = expect(await api(west,'/intakes'),200).items;
+  const eastList = expect(await api(eastStaff,'/intakes'),200).items;
+  mainIntake = mainList[0];
+  eastIntake = eastList[0];
+  assert.ok(mainIntake.is_open && eastIntake.is_open);
+  assert.equal(mainList.length,1);
+  assert.equal(mainIntake.campus_id,main.campus_id);
+  assert.equal(eastIntake.campus_id,east.campus_id);
+  expect(await api(west,'/masters/rooms',{ method:'POST',body:{ campus_id:east.campus_id,capacity:20,name:'Not allowed',kind:'lab' } }),403);
+  const createdRoom = expect(await api(admin,'/masters/rooms',{ method:'POST',body:{
+    campus_id:east.campus_id,capacity:26,name:'Testing Lab '+randomUUID(),kind:'lab' } }),201);
+  assert.equal(createdRoom.campus_id,east.campus_id);
+
+  const shared = expect(await api(registrar,'/reports/student-campuses'),200);
+  assert.equal(shared.campuses.length,2);
+  assert.equal(shared.unique_students,1);
+  assert.ok(shared.campuses.every(row => row.active_students===1));
+  const foreign = expect(await api(other,'/reports/student-campuses'),200);
+  assert.equal(foreign.campuses.length,1);
+  assert.equal(foreign.campuses[0].campus,'Central Campus');
+  assert.equal(expect(await api(registrar,'/reports/student-campuses?campus_id='+foreign.campuses[0].campus_id),200).unique_students,0);
+  const exported = expect(await api(registrar,'/exports/student-campuses',{ method:'POST',body:{ purpose:'Management review' } }),200);
+  assert.match(exported,/Unique students,1/);
+  assert.doesNotMatch(exported,/Central Campus|Meera Joshi/);
+  expect(await api(west,'/reports/student-campuses'),403);
+  await inTenant(malwa,db => db.query(`UPDATE role_grants g SET campus_id=$1,department_id=$2 FROM users u
+    WHERE g.user_id=u.id AND u.email='registrar-alt@malwa.example' AND g.role='registrar'`,[east.campus_id,east.id]));
+  const campusRegistrar = await staff('registrar-alt');
+  const scoped = expect(await api(campusRegistrar,'/reports/student-campuses'),200);
+  assert.deepEqual(scoped.campuses.map(row => row.campus_id),[east.campus_id]);
+  const scopedCsv = expect(await api(campusRegistrar,'/exports/student-campuses',{ method:'POST',
+    body:{ purpose:'Management review' } }),200);
+  assert.match(scopedCsv,/East Campus/);
+  assert.doesNotMatch(scopedCsv,/Main Campus/);
+
+  const future = await inTenant(malwa,db => one(db,"SELECT ((now() AT TIME ZONE 'Asia/Kolkata')::date+40)::text AS date"));
+  const proposed = expect(await api(admin,'/settings/rules',{ method:'POST',body:{
+    programme_id:mainIntake.programme_id,kind:'eligibility',effective_on:future.date,
+    source:'Synthetic policy amendment fixture',terms:{ minimum_age:17,maximum_age:65,minimum_result:55,requires_pass:true }
+  } }),201);
+  expect(await api(admin,'/settings/rules/'+proposed.id+'/approve',{
+    method:'POST',version:proposed.version,body:{ approval_reference:'Synthetic minute 43' }
+  }),403);
+  expect(await api(other,'/settings/rules/'+proposed.id+'/approve',{
+    method:'POST',version:proposed.version,body:{ approval_reference:'Synthetic minute 43' }
+  }),404);
+  expect(await api(registrar,'/settings/rules/'+proposed.id+'/approve',{
+    method:'POST',version:proposed.version,body:{ approval_reference:'Synthetic minute 43' }
+  }),200);
+  const rules = expect(await api(registrar,'/settings/rules'),200).items;
+  assert.equal(rules.find(rule => rule.id===proposed.id).terms.minimum_result,55);
+  assert.ok(rules.some(rule => rule.programme_id===mainIntake.programme_id && rule.terms.minimum_result===50));
+});
+
+test('duplicate enquiries keep their histories and one application survives concurrent conversion and creation',async () => {
+  const admissions = await staff('admissions');
+  const eastStaff = await staff('admissions-east');
+  const foreign = await staff('admissions','riverdale');
+  const visitor = browser();
+  visitor.csrf = expect(await api(visitor,'/auth/csrf'),200).csrf_token;
+  const next = await inTenant(malwa,db => one(db,`SELECT ((now() AT TIME ZONE 'Asia/Kolkata')::date+2)::text AS date`));
+  const intake_id = mainIntake.id;
+  const full_name = 'Riya Verma';
+  const mobile = '9000000187';
+  const birth_date = '2008-03-14';
+  const publicEntry = expect(await api(visitor,'/public/malwa/enquiries',{
+    method:'POST',body:{ intake_id,full_name,mobile,birth_date }
+  }),201);
+  const walkIn = expect(await api(admissions,'/enquiries',{
+    method:'POST',body:{ intake_id,full_name,mobile,birth_date,next_contact:next.date,channel:'walk_in' }
+  }),201);
+  const head = expect(await api(admissions,'/enquiries/'+walkIn.id),200);
+  const possible = head.duplicates.find(row => row.id===publicEntry.reference);
+  assert.ok(possible);
+  assert.equal(possible.channel,'public');
+  expect(await api(eastStaff,'/enquiries/'+walkIn.id),404);
+  expect(await api(foreign,'/enquiries/'+walkIn.id),404);
+  expect(await api(admissions,'/enquiries/'+walkIn.id+'/convert',{ method:'POST',version:head.version,body:{} }),409,'ENQUIRY_DUPLICATES');
+  const joined = expect(await api(admissions,'/enquiries/'+walkIn.id+'/merge',{ method:'POST',version:head.version,
+    body:{ duplicate_id:possible.id,duplicate_version:possible.version,reason:'Applicant confirmed both contacts' } }),200);
+  assert.equal(joined.owner_id,walkIn.owner_id);
+  assert.equal(joined.next_contact,walkIn.next_contact);
+  const rows = await Promise.all(Array.from({ length:3 },() => api(admissions,'/enquiries/'+walkIn.id+'/convert',
+    { method:'POST',version:joined.version,body:{} })));
+  const ids = rows.map(response => expect(response,200).id);
+  assert.equal(new Set(ids).size,1);
+  const history = expect(await api(admissions,'/enquiries/'+walkIn.id),200);
+  assert.deepEqual(new Set(history.history.map(row => row.channel)),new Set(['public','walk_in']));
+  assert.ok(history.activity.some(row => row.action==='enquiry.merged'));
+  assert.ok(history.activity.some(row => row.action==='enquiry.converted'));
+
+  const parallel = await Promise.all([1,2].map(() => admissionsApp(admissions,{
+    intake_id,full_name:'Concurrent Fixture',mobile:'9000000126',birth_date:'2007-01-22'
+  })));
+  assert.deepEqual(parallel.map(response => response.status).sort(),[201,409]);
+  assert.equal(parallel.find(response => response.status===409).body.error.code,'POSSIBLE_DUPLICATE');
+
+  const otherMobile = expect(await admissionsApp(admissions,{ intake_id,full_name,mobile:'9000000127',birth_date }),201);
+  const matches = expect(await api(admissions,appPath(ids[0])+'/duplicates'),200).items;
+  const match = matches.find(row => row.id===otherMobile.id);
+  assert.ok(match);
+  const primary = await refreshDraft(admissions,ids[0]);
+  expect(await api(admissions,appPath(ids[0])+'/merge',{ method:'POST',version:primary.version,
+    body:{ duplicate_id:match.id,duplicate_version:match.version,reason:'Same applicant and date confirmed' } }),200);
+  assert.ok((await refreshDraft(admissions,ids[0])).merged_applications.some(row => row.id===otherMobile.id));
+  assert.equal((await refreshDraft(admissions,otherMobile.id)).merge_reason,'Same applicant and date confirmed');
+  durableApplication = ids[0];
+
+  expect(await admissionsApp(eastStaff,{ intake_id,full_name,mobile,birth_date }),404);
+  const eastApp = expect(await admissionsApp(eastStaff,{ intake_id:eastIntake.id,full_name,mobile,birth_date }),201);
+  assert.equal(eastApp.campus_id,east.campus_id);
+  const registrar = await staff('registrar');
+  const report = expect(await api(registrar,'/reports/admissions-funnel'),200).items;
+  assert.deepEqual(new Set(report.map(row => row.campus_id)),new Set([main.campus_id,east.campus_id]));
+  const exportHead = await staff('admissions-head');
+  const csv = expect(await api(exportHead,'/exports/admissions-funnel',{ method:'POST',
+    body:{ purpose:'Admissions operations',campus_id:main.campus_id } }),200);
+  assert.match(csv,/Main Campus/);
+  assert.doesNotMatch(csv,/East Campus|Riya Verma/);
+});
+
+test('verified applicants recover drafts, validate required fields and replace unavailable files without inheriting decisions',async () => {
+  const client = await applicant('9000000187');
+  const outsider = await applicant('9000000188');
+  const admissions = await staff('admissions');
+  const accountsUser = await staff('accounts');
+  const minorBirth = await inTenant(malwa,db => one(db,"SELECT ((now() AT TIME ZONE 'Asia/Kolkata')::date-interval '17 years 8 months')::date::text AS dob"));
+  const minor = expect(await admissionsApp(outsider,{ intake_id:mainIntake.id,full_name:'Aman Sharma',
+    birth_date:minorBirth.dob,address:sampleAddress,result:67,category:'general' }),201);
+  const missingGuardian = expect(await api(outsider,appPath(minor.id)+'/submit',{
+    method:'POST',version:minor.version,body:{}
+  }),422,'APPLICATION_INCOMPLETE');
+  assert.equal(missingGuardian.error.fields.contact,'required');
+  const eastStaff = await staff('admissions-east');
+  const request = { intake_id:mainIntake.id,birth_date:'2008-03-14',full_name:'Riya Verma' };
+  const claimed = expect(await admissionsApp(client,request),201);
+  assert.equal(claimed.id,durableApplication);
+  assert.equal(expect(await api(client,'/applications?own=true'),200).items[0].id,durableApplication);
+  expect(await api(outsider,appPath(claimed.id)),404);
+  const path = appPath(claimed.id);
+  const draft = await refreshDraft(client,claimed.id);
+  expect(await api(client,path+'/submit',{ method:'POST',version:draft.version,body:{} }),422,'APPLICATION_INCOMPLETE');
+  expect(await api(client,path,{ method:'PATCH',version:draft.version,body:{ result:101 } }),400);
+  expect(await api(client,path,{ method:'PATCH',version:draft.version,body:{ address:{ ...sampleAddress,pin:'052001' } } }),400);
+  expect(await api(client,path,{ method:'PATCH',version:draft.version,body:{ birth_date:'2019-01-02' } }),422,'AGE_OUT_OF_RANGE');
+  const saved = expect(await api(client,path,{ method:'PATCH',version:draft.version,body:{
+    address:sampleAddress,result:74.25,category:'general',contact:{ name:'Sanjay Verma',relation:'Parent',mobile:'9000000119' }
+  } }),200);
+  assert.equal((await refreshDraft(client,claimed.id)).result,74.25);
+  const submitted = expect(await api(client,path+'/submit',{ method:'POST',version:saved.version,body:{} }),200);
+  assert.equal(submitted.status,'submitted');
+  assert.equal((await refreshDraft(client,claimed.id)).rule_snapshot.eligibility.minimum_result,50);
+
+  const uploadPath = path+'/documents/mark_sheet';
+  expect(await api(client,uploadPath,{ method:'POST',bytes:Buffer.from('not an image'),type:'image/png',key:randomUUID() }),422,'INVALID_FILE');
+  const upload = async options => expect(await api(client,uploadPath,{ method:'POST',type:'application/pdf',key:randomUUID(),
+    bytes:certificateBytes,...options }),202);
+  const first = await upload();
+  firstDocument = first.document.id;
+  expect(await api(client,docPath(firstDocument)+'/content'),409,'FILE_NOT_READY');
+  await worker({ batch:50 });
+  const firstRef = await inTenant(malwa,db => one(db,`SELECT f.object_key FROM application_documents d
+    JOIN private_files f ON f.id=d.file_id WHERE d.id=$1`,[firstDocument]));
+  assert.ok(stored.has(firstRef.object_key));
+  const ready = (await refreshDraft(admissions,claimed.id)).documents.find(row => row.id===firstDocument);
+  assert.equal(ready.status,'uploaded');
+  expect(await api(outsider,docPath(firstDocument)+'/content'),404);
+  expect(await api(eastStaff,docPath(firstDocument)+'/content'),404);
+  expect(await api(accountsUser,docPath(firstDocument)+'/content'),403);
+  const content = await api(client,docPath(firstDocument)+'/content');
+  assert.equal(content.status,200);
+  assert.match(content.headers.get('content-disposition'),/^attachment/);
+  readFailures.add(firstRef.object_key);
+  expect(await api(client,docPath(firstDocument)+'/content'),503,'STORAGE_UNAVAILABLE');
+  readFailures.delete(firstRef.object_key);
+  assert.equal((await refreshDraft(client,claimed.id)).documents.find(row => row.kind==='mark_sheet').status,'uploaded');
+
+  const review = { certificate_name:'Riya S. Verma',result:74.25,passed:true };
+  expect(await api(admissions,docPath(firstDocument)+'/decision',{ method:'POST',version:ready.version,
+    body:{ decision:'verified',fields:review } }),422,'MANUAL_NAME_COMPARISON');
+  expect(await api(admissions,docPath(firstDocument)+'/decision',{ method:'POST',version:ready.version,
+    body:{ decision:'returned',reason:'Blurred name and marks. Upload a clear image of the entire sheet.' } }),200);
+  assert.match((await refreshDraft(client,claimed.id)).documents.find(row => row.kind==='mark_sheet').photo_guidance,/corners/);
+
+  const identity = expect(await api(client,path+'/documents/identity',{ method:'POST',
+    type:'application/pdf',bytes:certificateBytes,key:randomUUID() }),202);
+  await worker({ batch:50 });
+  const idDoc = (await refreshDraft(admissions,claimed.id)).documents.find(row => row.kind==='identity');
+  expect(await api(admissions,docPath(identity.document.id)+'/decision',{ method:'POST',version:idDoc.version,
+    body:{ decision:'verified',fields:{ identity_last_four:'123456789000' } }
+  }),400);
+  expect(await api(admissions,docPath(identity.document.id)+'/decision',{ method:'POST',version:idDoc.version,
+    body:{ decision:'verified',fields:{ identity_last_four:'0187' } }
+  }),200);
+  assert.equal((await refreshDraft(admissions,claimed.id)).documents.find(row => row.kind==='identity').identity_last_four,'0187');
+  const encryptedIdentity = await inTenant(malwa,db => one(db,'SELECT identity_digits FROM application_documents WHERE id=$1',[idDoc.id]));
+  assert.equal(typeof encryptedIdentity.identity_digits.ciphertext,'string');
+  const scanFail = await upload({ bytes:Buffer.from('%PDF-1.7\nsynthetic-rejected-marker') });
+  await worker({ batch:50 });
+  assert.equal((await refreshDraft(client,claimed.id)).documents.find(row => row.kind==='mark_sheet').processing_error,'FILE_REJECTED');
+  const second = await upload();
+  await worker({ batch:50 });
+  const nextDoc = (await refreshDraft(client,claimed.id)).documents.find(row => row.kind==='mark_sheet');
+  assert.equal(nextDoc.status,'uploaded');
+  expect(await api(admissions,docPath(second.document.id)+'/decision',{ method:'POST',version:nextDoc.version,
+    body:{ decision:'verified',fields:{ ...review,name_comparison_confirmed:true } } }),200);
+  const secondRef = await inTenant(malwa,db => one(db,`SELECT f.object_key FROM application_documents d
+    JOIN private_files f ON f.id=d.file_id WHERE d.id=$1`,[second.document.id]));
+  stored.delete(secondRef.object_key);
+  expect(await api(client,docPath(second.document.id)+'/content'),409,'REUPLOAD_REQUIRED');
+  assert.equal((await refreshDraft(client,claimed.id)).documents.find(row => row.kind==='mark_sheet').decision,'verified');
+
+  const latest = await upload();
+  currentDocument = latest.document.id;
+  const latestRef = await inTenant(malwa,db => one(db,`SELECT f.id,f.object_key FROM application_documents d
+    JOIN private_files f ON f.id=d.file_id WHERE d.id=$1`,[currentDocument]));
+  transient.add(latestRef.id);
+  await worker({ batch:50 });
+  assert.equal((await refreshDraft(client,claimed.id)).documents.find(row => row.kind==='mark_sheet').processing_error,'TEMPORARY_UNAVAILABLE');
+  await inTenant(malwa,db => db.query('UPDATE jobs SET available_at=clock_timestamp() WHERE id=$1',[latest.job_id]));
+  await worker({ batch:50 });
+  const recovered = await refreshDraft(client,claimed.id);
+  assert.equal(recovered.documents.find(row => row.kind==='mark_sheet').status,'uploaded');
+  assert.equal(recovered.documents.find(row => row.kind==='mark_sheet').decision,null);
+  assert.ok(recovered.document_history.some(row => row.id===second.document.id && row.decision==='verified'));
+  assert.ok(recovered.document_history.some(row => row.id===firstDocument && row.decision==='returned'));
+  replacementKeys = [firstRef.object_key,latestRef.object_key];
+  assert.ok(await inTenant(malwa,db => one(db,"SELECT id FROM jobs WHERE id=$1 AND status='failed'",[scanFail.job_id])));
+});
+
+test('retention uses the final rejection date, survives replay and storage retries, and preserves financial and audit evidence',async () => {
+  const registrar = await staff('registrar');
+  const foreign = await staff('registrar','riverdale');
+  const admissions = await staff('admissions');
+  const pending = await refreshDraft(registrar,durableApplication);
+  expect(await api(registrar,appPath(durableApplication)+'/reject',{ method:'POST',version:pending.version,
+    body:{ reason:'Synthetic final rejection for retention verification.' } }),200);
+  const finance = await inTenant(malwa,async db => {
+    const before = await one(db,'SELECT id,receipt_no,amount_paise FROM fee_records LIMIT 1');
+    await db.query('UPDATE fee_records SET application_id=$1 WHERE id=$2',[durableApplication,before.id]);
+    await db.query(`UPDATE applications SET rejected_at=((now() AT TIME ZONE 'Asia/Kolkata')::date-interval '12 months'+interval '1 day')::timestamptz
+      WHERE id=$1`,[durableApplication]);
+    return before;
+  });
+  let due = expect(await api(registrar,'/retention/deadlines?kind=rejected_application'),200);
+  assert.ok(!due.items.some(row => row.id===durableApplication));
+  const requestBody = { kind:'rejected_application',object_id:durableApplication,purpose:'Applicant data disposal request',
+    retention_reason:'Preserve statutory receipt and decision audit evidence' };
+  expect(await api(registrar,'/retention/requests',{ method:'POST',body:requestBody }),422,'RETENTION_NOT_DUE');
+  await inTenant(malwa,db => db.query(`UPDATE applications SET rejected_at=((now() AT TIME ZONE 'Asia/Kolkata')::date-interval '12 months')::timestamptz
+    WHERE id=$1`,[durableApplication]));
+  due = expect(await api(registrar,'/retention/deadlines?kind=rejected_application'),200);
+  const eligible = due.items.find(row => row.id===durableApplication);
+  assert.ok(eligible?.demo_only);
+  assert.ok(eligible.approval_reference);
+  assert.equal(expect(await api(foreign,'/retention/deadlines?kind=rejected_application'),200).items.length,0);
+  expect(await api(admissions,'/retention/requests',{ method:'POST',body:requestBody }),403);
+  expect(await api(foreign,'/retention/requests',{ method:'POST',body:requestBody }),404);
+  const req = expect(await api(registrar,'/retention/requests',{ method:'POST',body:requestBody }),201);
+  const replayReq = expect(await api(registrar,'/retention/requests',{ method:'POST',body:requestBody }),200);
+  assert.equal(replayReq.id,req.id);
+  const execute = () => api(registrar,'/retention/requests/'+req.id+'/execute',{ method:'POST',body:{},version:req.version });
+  const queued = expect(await execute(),200);
+  assert.equal(queued.status,'deleting_files');
+  assert.equal(expect(await execute(),200).status,'deleting_files');
+  const redacted = await refreshDraft(registrar,durableApplication);
+  assert.equal(redacted.full_name,null);
+  assert.equal(redacted.address,null);
+  assert.equal(redacted.contact,null);
+  expect(await api(registrar,docPath(currentDocument)+'/content'),404);
+  deleteFailures.add(replacementKeys[1]);
+  await worker({ batch:50 });
+  assert.ok(!stored.has(replacementKeys[0]));
+  assert.ok(stored.has(replacementKeys[1]));
+  assert.equal(expect(await execute(),200).status,'deleting_files');
+  deleteFailures.delete(replacementKeys[1]);
+  await inTenant(malwa,db => db.query(`UPDATE jobs SET available_at=clock_timestamp() WHERE id IN
+    (SELECT job_id FROM deletion_request_files WHERE request_id=$1)`,[req.id]));
+  await worker({ batch:50 });
+  assert.ok(!stored.has(replacementKeys[1]));
+  assert.equal(expect(await execute(),200).status,'completed');
+  assert.equal(expect(await execute(),200).status,'completed');
+  const results = await inTenant(malwa,async db => ({
+    ledger:await one(db,'SELECT id,receipt_no,amount_paise,application_id FROM fee_records WHERE id=$1',[finance.id]),
+    audit:(await db.query('SELECT action FROM audit_events WHERE object_id=ANY($1::uuid[])',[[req.id,firstDocument]])).rows.map(row => row.action)
+  }));
+  assert.deepEqual(results.ledger,{ ...finance,application_id:durableApplication });
+  assert.equal(results.audit.filter(action => action==='retention.completed').length,1);
+  assert.ok(results.audit.includes('document.returned'));
+  for (const kind of ['student','fee_record']) {
+    const eligible = expect(await api(registrar,'/retention/deadlines?kind='+kind),200).items[0];
+    assert.ok(eligible?.rule_id);
+    assert.notEqual(eligible.rule_id,req.rule_id);
+    const request = expect(await api(registrar,'/retention/requests',{ method:'POST',body:{
+      ...requestBody,kind,object_id:eligible.id
+    } }),201);
+    assert.equal(expect(await api(registrar,'/retention/requests/'+request.id+'/execute',{
+      method:'POST',version:request.version,body:{}
+    }),200).status,'completed');
+  }
+  const retained = await inTenant(malwa,db => one(db,'SELECT amount_paise,private_notes FROM fee_records WHERE id=$1',[finance.id]));
+  assert.equal(retained.amount_paise,finance.amount_paise);
+  assert.equal(retained.private_notes,null);
 });

@@ -19,6 +19,7 @@ const envSchema = z.object({
   S3_SIGNING_ENDPOINT: origin.optional(),
   CLAMD_HOST: z.string().min(1).optional(),
   CLAMD_PORT: z.coerce.number().int().min(1).max(65535).default(3310),
+  DEMO_MOBILE_CODES: z.enum(['true','false']).default('false').transform(value => value === 'true'),
   SENTRY_DSN: z.url().optional()
 });
 
