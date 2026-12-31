@@ -163,6 +163,19 @@ async function loadOffice(office) {
     entry(row.title, 'Updated ' + date(row.updated_at), row.status,
       [action('Open', () => navigate(office, row.id))]))]);
   const tools = element('div', { class: 'stack' });
+  if (office === 'accounts' && has('admissions.finance_review')) {
+    const reviews = panel('Admissions payments to review');
+    const reasons = {
+      withdrawn_with_payment:'Applicant withdrew after payment',
+      expired_with_payment:'The seat hold expired with a payment on record',
+      late_payment:'Payment arrived without an active accepted seat hold',
+      enrollment_conflict:'The student already has a seat in this intake'
+    };
+    await appendPages(reviews,'/admission-finance-reviews',row => element('article',{ class:'entry' },
+      element('h3',{},row.application_no+' · '+row.campus),
+      element('ul',{},row.flags.map(flag => element('li',{},reasons[flag.reason]+' · '+date(flag.opened_at))))));
+    tools.append(reviews);
+  }
   if (has(office + '.write')) {
     const relevantRoles = office === 'admissions' ? ['admissions','admissions_head'] : ['accounts'];
     const available = structure.departments.filter(scope => app.user.grants.some(grant => relevantRoles.includes(grant.role)

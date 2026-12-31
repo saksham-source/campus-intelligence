@@ -2,6 +2,8 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { after, before, test } from 'node:test';
+import { completeAdmissionPayment, lockAdmissionForPayment } from '../src/admission-enrollment.js';
+import { expiryFor, expireDueAdmissions } from '../src/admission-status.js';
 import { createApp } from '../src/app.js';
 import { config } from '../src/config.js';
 import { connect, one, transaction, verifyRuntimeRole } from '../src/db.js';
@@ -681,7 +683,7 @@ test('verified applicants recover drafts, validate required fields and replace u
   expect(await api(client,path+'/submit',{ method:'POST',version:draft.version,body:{} }),422,'APPLICATION_INCOMPLETE');
   expect(await api(client,path,{ method:'PATCH',version:draft.version,body:{ result:101 } }),400);
   expect(await api(client,path,{ method:'PATCH',version:draft.version,body:{ address:{ ...sampleAddress,pin:'052001' } } }),400);
-  expect(await api(client,path,{ method:'PATCH',version:draft.version,body:{ birth_date:'2019-01-02' } }),422,'AGE_OUT_OF_RANGE');
+  expect(await api(client,path,{ method:'PATCH',version:draft.version,body:{ birth_date:'2099-01-02' } }),422,'INVALID_BIRTH_DATE');
   const saved = expect(await api(client,path,{ method:'PATCH',version:draft.version,body:{
     address:sampleAddress,result:74.25,category:'general',contact:{ name:'Sanjay Verma',relation:'Parent',mobile:'9000000119' }
   } }),200);
@@ -840,4 +842,203 @@ test('retention uses the final rejection date, survives replay and storage retri
   const retained = await inTenant(malwa,db => one(db,'SELECT amount_paise,private_notes FROM fee_records WHERE id=$1',[finance.id]));
   assert.equal(retained.amount_paise,finance.amount_paise);
   assert.equal(retained.private_notes,null);
+});
+
+test('verified results, registrar decisions and a last-seat race preserve the offer, fee plan, queue and ledger', async () => {
+  const officer = await staff('admissions');
+  const registrar = await staff('registrar');
+  const finance = await staff('finance');
+  const applicantA = await applicant('9000000187');
+  const applicantB = await applicant('9000000188');
+  const { section,fee } = await inTenant(malwa,async db => ({
+    section:await one(db,`INSERT INTO sections (organization_id,campus_id,department_id,programme_id,intake_id,name,capacity,created_by,updated_by)
+      SELECT organization_id,campus_id,department_id,programme_id,id,'Test final seat',1,$2,$2 FROM intakes WHERE id=$1 RETURNING id`,
+    [mainIntake.id,officer.id]),
+    fee:await one(db,"SELECT id FROM rule_versions WHERE programme_id=$1 AND kind='fee' AND approved_at IS NOT NULL",[mainIntake.programme_id])
+  }));
+  const run = (client,id,action,version,body={}) => api(client,appPath(id)+'/'+action,{ method:'POST',version,body });
+  async function prepare(client,name,birthDate) {
+    const created=expect(await admissionsApp(client,{ intake_id:mainIntake.id,birth_date:birthDate,full_name:name,
+      address:sampleAddress,result:99,category:'general',contact:{ name:'Demo Guardian',relation:'Parent',mobile:'9000000119' } }),201);
+    expect(await run(client,created.id,'submit',created.version),200);
+    const opened=await refreshDraft(officer,created.id);
+    const reviewed=expect(await run(officer,created.id,'start-review',opened.version),200);
+    assert.equal(reviewed.status,'in_review');
+    assert.ok((await refreshDraft(officer,created.id)).blocking_documents.some(row=>row.kind==='transfer_certificate'));
+    expect(await run(officer,created.id,'recommend',reviewed.version),422,'DOCUMENT_MISSING');
+    for (const kind of opened.checklist) expect(await api(client,appPath(created.id)+'/documents/'+kind,{
+      method:'POST',type:'application/pdf',bytes:certificateBytes,key:randomUUID()
+    }),202);
+    await worker({ batch:50 });
+    return created.id;
+  }
+  async function verify(id,value,passed,returnTransfer = false) {
+    const row=await refreshDraft(officer,id);
+    for (const doc of row.documents) {
+      const data=doc.kind==='transfer_certificate' && returnTransfer
+        ? { decision:'returned',reason:'Upload a readable transfer certificate.' }
+        : { decision:'verified',fields:doc.kind==='mark_sheet' ? { certificate_name:row.full_name,result:value,passed }
+          : doc.kind==='identity' ? { identity_last_four:'0187' } : {} };
+      expect(await api(officer,docPath(doc.id)+'/decision',{ method:'POST',version:doc.version,body:data }),200);
+    }
+    return refreshDraft(officer,id);
+  }
+  const a=await prepare(applicantA,'Seat Applicant One','2008-04-14');
+  const b=await prepare(applicantB,'Seat Applicant Two','2008-05-13');
+  const approved=await verify(a,50,true);
+  const blocked=await verify(b,74.25,true,true);
+  assert.equal(approved.eligibility.status,'eligible');
+  assert.equal(approved.eligibility.checks[1].measured,'50%');
+  assert.equal(approved.eligibility.checks[2].measured,'18 years');
+  assert.deepEqual(approved.sections.find(row => row.name==='Section B'),{
+    id:approved.sections.find(row => row.name==='Section B').id,name:'Section B',capacity:40,enrolled:33,active_holds:4,free_seats:3,next_candidate:null
+  });
+  assert.equal(blocked.eligibility,null);
+  const terms={ section_id:section.id,fee_structure_id:fee.id,scholarship_code:'TUITION10',
+    reply_by:new Date(Date.now()+60000).toISOString(),reason:'Approved for the admissions fixture.' };
+  const err=expect(await run(registrar,b,'offer',blocked.version,terms),422,'DOCUMENT_MISSING');
+  assert.ok(err.error.fields.documents.includes('Transfer certificate'));
+  const savedA=expect(await run(officer,a,'recommend',approved.version),200);
+  expect(await run(officer,a,'offer',savedA.version,terms),403);
+  expect(await api(applicantA,appPath(a),{ method:'PATCH',version:savedA.version,body:{ status:'enrolled' } }),409,'INVALID_STATE');
+  const replacement=expect(await api(applicantB,appPath(b)+'/documents/transfer_certificate',{
+    method:'POST',type:'application/pdf',bytes:certificateBytes,key:randomUUID()
+  }),202);
+  await worker({ batch:50 });
+  expect(await api(officer,docPath(replacement.document.id)+'/decision',{ method:'POST',version:replacement.document.version,
+    body:{ decision:'verified',fields:{} } }),200);
+  const savedB=expect(await run(officer,b,'recommend',blocked.version),200);
+  const results=await Promise.all([run(registrar,a,'offer',savedA.version,terms),run(registrar,b,'offer',savedB.version,terms)]);
+  assert.deepEqual(results.map(result=>result.status).sort(),[201,409]);
+  const winnerIndex=results.findIndex(result=>result.status===201);
+  const winner=[a,b][winnerIndex];
+  const loser=[b,a][winnerIndex];
+  const winningApplicant=[applicantA,applicantB][winnerIndex];
+  const losingApplicant=[applicantB,applicantA][winnerIndex];
+  const won=expect(results[winnerIndex],201);
+  expect(results[1-winnerIndex],409,'NO_SEAT');
+  const plan=won.offer.fee_plan;
+  assert.equal(plan.collectible_at,null);
+  assert.equal(plan.terms.total_paise,6200000);
+  assert.equal(plan.terms.deposit_paise,200000);
+  assert.equal(plan.terms.scholarship.amount_paise,480000);
+  assert.equal(plan.terms.payable_paise,5720000);
+  assert.deepEqual(plan.terms.instalments.map(row=>row.amount_paise),[2860000,1430000,1430000]);
+  assert.equal(expect(await run(registrar,winner,'offer',won.version-1,terms),200).offer.fee_plan.id,plan.id);
+  expect(await run(registrar,winner,'offer',won.version,{ ...terms,scholarship_code:null }),409,'OFFER_EXISTS');
+  const eligible=await refreshDraft(registrar,loser);
+  const waitlisted=expect(await run(registrar,loser,'waitlist',eligible.version,
+    { section_id:section.id,reason:'The last seat was held by another application.' }),200);
+  assert.equal(waitlisted.status,'eligible');
+  assert.equal((await refreshDraft(losingApplicant,loser)).waiting_list.section,'Test final seat');
+  expect(await run(losingApplicant,winner,'accept',won.version,{ confirm:true }),404);
+  expect(await run(winningApplicant,winner,'accept',won.version,{ confirm:false }),400);
+  const accepted=expect(await run(winningApplicant,winner,'accept',won.version,{ confirm:true }),200);
+  assert.equal(accepted.status,'accepted');
+  assert.equal(accepted.offer.fee_plan.id,plan.id);
+  assert.ok(accepted.offer.fee_plan.collectible_at);
+  const receiptNo='TEST-PARTIAL-'+randomUUID();
+  const ctx={ organizationId:malwa.id,actorId:finance.id,requestId:randomUUID() };
+  const allocate=(id,number,amount,balance)=>inTenant(malwa,async db=>{
+    const app=await lockAdmissionForPayment(db,id);
+    await db.query(`INSERT INTO fee_records (organization_id,campus_id,department_id,application_id,receipt_no,amount_paise,created_by,updated_by)
+      VALUES ($1,$2,$3,$4,$5,$6,$7,$7) ON CONFLICT DO NOTHING`,[malwa.id,app.campus_id,app.department_id,id,number,amount,finance.id]);
+    return completeAdmissionPayment(db,ctx,app,{ receiptNo:number,firstInstalmentBalancePaise:balance });
+  });
+  assert.equal((await allocate(winner,receiptNo,1000000,1860000)).status,'accepted');
+  const withdrawn=expect(await run(winningApplicant,winner,'withdraw',accepted.version,
+    { confirm:true,reason:'I am taking a place at another campus.' }),200);
+  assert.equal(withdrawn.status,'withdrawn');
+  expect(await run(winningApplicant,winner,'withdraw',accepted.version,
+    { confirm:true,reason:'I am taking a place at another campus.' }),200);
+  assert.equal((await refreshDraft(winningApplicant,winner)).offer.hold_status,'released');
+  assert.equal((await refreshDraft(registrar,loser)).sections.find(row=>row.id===section.id).next_candidate.id,loser);
+  const reviews=expect(await api(finance,'/admission-finance-reviews'),200).items;
+  assert.ok(reviews.some(row=>row.id===winner && row.flags[0].reason==='withdrawn_with_payment'));
+  const freshOffer=expect(await run(registrar,loser,'offer',waitlisted.version,terms),201);
+  const freshAccepted=expect(await run(losingApplicant,loser,'accept',freshOffer.version,{ confirm:true }),200);
+  const fullReceipt='TEST-FULL-'+randomUUID();
+  const enrollment=await allocate(loser,fullReceipt,2860000,0);
+  assert.equal(enrollment.status,'enrolled');
+  assert.deepEqual(await allocate(loser,fullReceipt,2860000,0),enrollment);
+  expect(await run(losingApplicant,loser,'withdraw',freshAccepted.version+1,
+    { confirm:true,reason:'Withdrawal after enrollment is unavailable.' }),409,'INVALID_STATE');
+  const verifiedState=await refreshDraft(losingApplicant,loser);
+  assert.equal(verifiedState.offer.hold_status,'used');
+  assert.ok(verifiedState.enrollment.student_no);
+  await inTenant(malwa,async db=>{
+    assert.ok(await one(db,'SELECT receipt_no FROM fee_records WHERE receipt_no=$1',[receiptNo]));
+    assert.equal((await one(db,"SELECT count(*)::int AS count FROM outbox WHERE event_type='student_enrolled' AND object_id=$1",[loser])).count,1);
+  });
+});
+
+test('expiry distinguishes incomplete applications, staff verification, unanswered offers and unpaid acceptance',async () => {
+  const registrar=await staff('registrar');
+  const seeded=await transaction(owner,malwa.id,async db=>{
+    const i=await one(db,`INSERT INTO intakes
+      (organization_id,campus_id,department_id,programme_id,name,starts_on,opens_on,closes_on,documents_due_on,checklist,created_by,updated_by)
+      SELECT organization_id,campus_id,department_id,programme_id,'Expired fixture',current_date-10,current_date-15,current_date-12,
+        current_date-11,ARRAY['mark_sheet'],$2,$2 FROM intakes WHERE id=$1 RETURNING *`,[mainIntake.id,registrar.id]);
+    const ids={};
+    for (const [name,status] of [['draft','draft'],['missing','submitted'],['awaiting','in_review'],['returned','in_review']]) {
+      ids[name]=(await one(db,`INSERT INTO applications
+        (organization_id,campus_id,department_id,programme_id,intake_id,full_name,status,checklist,created_by,updated_by)
+        VALUES ($1,$2,$3,$4,$5,$6,$7,ARRAY['mark_sheet'],$8,$8) RETURNING id`,
+      [malwa.id,i.campus_id,i.department_id,i.programme_id,i.id,'Expired QA '+name,status,registrar.id])).id;
+    }
+    for (const kind of ['awaiting','returned']) {
+      const key=malwa.id.replaceAll('-','')+'/'+randomUUID().replaceAll('-','')+randomUUID().replaceAll('-','');
+      const file=await one(db,`INSERT INTO private_files
+        (organization_id,application_id,object_key,content_type,sha256,status,created_by,updated_by)
+        VALUES ($1,$2,$3,'application/pdf',decode(repeat('00',32),'hex'),'ready',$4,$4) RETURNING id`,
+      [malwa.id,ids[kind],key,registrar.id]);
+      const returned=kind==='returned';
+      await db.query(`INSERT INTO application_documents
+        (organization_id,application_id,file_id,kind,decision,reviewed_by,reviewed_at,return_reason,created_by,updated_by)
+        VALUES ($1,$2,$3,'mark_sheet',$4::text,CASE WHEN $4::text IS NULL THEN NULL ELSE $5::uuid END,
+          CASE WHEN $4 IS NULL THEN NULL ELSE clock_timestamp() END,$6,$5,$5)`,
+      [malwa.id,ids[kind],file.id,returned ? 'returned' : null,registrar.id,returned ? 'Replace the missing page.' : null]);
+    }
+    const [unanswered,unpaid]=await db.query(`SELECT a.id FROM applications a JOIN seat_holds h ON h.application_id=a.id
+      WHERE a.application_no LIKE 'APP-DEMO-HOLD-%' ORDER BY a.application_no LIMIT 2`).then(r=>r.rows);
+    await db.query(`UPDATE seat_holds SET expires_at=clock_timestamp()-interval '1 seconds' WHERE application_id=ANY($1::uuid[])`,
+      [[unanswered.id,unpaid.id]]);
+    await db.query("UPDATE applications SET status='accepted' WHERE id=$1",[unpaid.id]);
+    await db.query("UPDATE fee_plans SET collectible_at=clock_timestamp()-interval '1 minute' WHERE application_id=$1",[unpaid.id]);
+    assert.ok(await expiryFor(db,ids.draft));
+    assert.ok(await expiryFor(db,ids.missing));
+    assert.ok(await expiryFor(db,ids.returned));
+    assert.equal(await expiryFor(db,ids.awaiting),undefined);
+    return { ...ids,unanswered:unanswered.id,unpaid:unpaid.id };
+  });
+  assert.equal((await refreshDraft(registrar,seeded.unpaid)).sections.find(section=>section.name==='Section B').free_seats,5);
+  const run=fn=>inTenant(malwa,fn);
+  const ctx={ organizationId:malwa.id,actorId:malwa.system_actor_id };
+  await Promise.all([expireDueAdmissions(run,ctx),expireDueAdmissions(run,ctx)]);
+  await expireDueAdmissions(run,ctx);
+  for (const [name,id] of Object.entries(seeded)) {
+    const row=await refreshDraft(registrar,id);
+    if (name==='awaiting') {
+      assert.equal(row.status,'in_review');
+      continue;
+    }
+    assert.equal(row.status,'expired');
+    assert.ok(row.closure_deadline);
+    assert.ok(row.closure_reason);
+    assert.equal(await run(db=>one(db,"SELECT count(*)::int AS count FROM audit_events WHERE object_id=$1 AND action='application.expired'",[id])).then(row=>row.count),1);
+    if (['unanswered','unpaid'].includes(name)) assert.equal(row.offer.hold_status,'expired');
+  }
+  const unpaid=await refreshDraft(registrar,seeded.unpaid);
+  assert.match(unpaid.closure_reason,/first instalment/);
+  assert.equal(unpaid.sections.find(section=>section.name==='Section B').free_seats,5);
+  assert.ok(unpaid.offer.fee_plan.closed_at);
+  const finance=await staff('finance');
+  const late=await run(async db=>{
+    const app=await lockAdmissionForPayment(db,seeded.unpaid);
+    await db.query(`INSERT INTO fee_records (organization_id,campus_id,department_id,application_id,receipt_no,amount_paise,created_by,updated_by)
+      VALUES ($1,$2,$3,$4,'TEST-LATE-RECEIPT',2860000,$5,$5)`,[malwa.id,app.campus_id,app.department_id,app.id,finance.id]);
+    return completeAdmissionPayment(db,{ ...ctx,requestId:randomUUID() },app,{ receiptNo:'TEST-LATE-RECEIPT',firstInstalmentBalancePaise:0 });
+  });
+  assert.equal(late.status,'finance_review');
+  assert.ok(expect(await api(finance,'/admission-finance-reviews'),200).items.some(row=>row.id===seeded.unpaid && row.flags[0].reason==='late_payment'));
 });

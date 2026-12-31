@@ -1,10 +1,12 @@
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import { audit } from './audit.js';
+import { decisionView } from './admission-decisions.js';
+import { applicationStatuses, closeWaitingSpot, documentReviewStates, expiryFor } from './admission-status.js';
 import { ageOn, draftFields, mobile, mobileKey, nameKey, protect, reveal } from './admissions-fields.js';
 import { effectiveProgrammeRules, findIntake, openIntake } from './campus-masters.js';
 import { one } from './db.js';
-import { checkVersion, missing, page, paginate, parse, Problem, reason, uuid, wantedVersion } from './errors.js';
+import { checkVersion, forbidden, missing, page, paginate, parse, Problem, reason, uuid, wantedVersion } from './errors.js';
 import { idempotent } from './idempotency.js';
 import { allows, capabilities, requirePermission, requirePermissionScopes, requireResourcePermission, scopeSQL } from './permissions.js';
 
@@ -44,6 +46,7 @@ const summary = row => ({
 function appDetails(settings, row) {
   return { ...summary(row), birth_date: row.birth_date, address: row.address, result: row.result === null ? null : Number(row.result),
     category: row.category, contact: reveal(settings,row,'contact_secret'), mobile: reveal(settings,row,'mobile_secret'),
+    closure_reason: row.closure_reason, closure_deadline: row.closure_deadline, information_request: row.information_request,
     rejection_reason: row.rejection_reason, rejected_at: row.rejected_at, merged_into: row.merged_into,
     checklist: row.checklist, rule_snapshot: row.rule_snapshot };
 }
@@ -54,13 +57,6 @@ export async function checkedDraft(db, settings, intake, data, complete = false)
     throw new Problem(422, 'INVALID_BIRTH_DATE', 'Enter a birth date in the past.', { fields: { birth_date: 'past_date_required' } });
   }
   const rules = await effectiveProgrammeRules(db, intake.programme_id,intake.today,settings.production);
-  if (date) {
-    const age = ageOn(date, intake.starts_on);
-    if (age < rules.eligibility.minimum_age || age > rules.eligibility.maximum_age) {
-      throw new Problem(422, 'AGE_OUT_OF_RANGE', 'The date of birth is outside the programme age limits on the intake start date.',
-        { fields: { birth_date: 'age_out_of_range' } });
-    }
-  }
   if (data.category && !rules.category.codes.includes(data.category)) {
     throw new Problem(422, 'INVALID_CATEGORY', 'Choose a category approved for this programme.', { fields: { category: 'not_configured' } });
   }
@@ -120,20 +116,28 @@ export async function createDraft(db, ctx, settings, intake, data, { owner = nul
   return existing;
 }
 
-function stateMessage(app, docs) {
+function stateMessage(app, docs, decision, own) {
   if (app.anonymized_at) return 'Personal data has been removed under the retention policy.';
   if (app.status === 'merged') return 'Review the primary application for current actions.';
   if (app.status === 'rejected') return 'Review the registrar’s decision.';
+  if (app.status === 'expired') return own ? 'Contact admissions about future intakes or waiting list options.' : 'Review the waiting list for the next eligible applicant.';
+  if (app.status === 'withdrawn') return 'Your application is closed.';
+  if (app.status === 'enrolled') return 'Your enrollment is confirmed.';
+  if (decision.deadline_passed) return 'The deadline has passed. This application is awaiting closure.';
+  if (app.status === 'offered') return 'Review the offer and fee plan, then respond by the reply deadline.';
+  if (app.status === 'accepted') return 'Pay the first instalment in full before the seat hold deadline to confirm enrollment.';
+  if (decision.waiting_list) return 'Admissions will contact you if the registrar can offer you a seat.';
   if (app.status === 'draft') return 'Save your details, upload the checklist files and submit when ready.';
   if (docs.some(doc => ['returned','unavailable','failed'].includes(doc.status))) return 'Replace the files marked for reupload.';
   if (app.checklist.some(kind => !docs.find(doc => doc.kind === kind))) return 'Upload the missing checklist files.';
+  if (app.information_request) return 'Contact admissions with the information requested by the registrar.';
   return docs.some(doc => doc.status !== 'verified') ? 'Admissions will review the uploaded files.' : 'Your documents are verified. Wait for the registrar’s decision.';
 }
 
 export function applicationRoutes(router, secure, settings, documentView) {
   router.get('/applications', secure(async (db, ctx, req) => {
     const filters = parse(page.extend({ own: z.literal('true').optional(), campus_id: uuid.optional(), programme_id: uuid.optional(),
-      status: z.enum(['draft','submitted','in_review','rejected','merged']).optional(), owner: z.union([uuid,z.literal('me')]).optional(),
+      status: z.enum(applicationStatuses).optional(), owner: z.union([uuid,z.literal('me')]).optional(),
       waiting_days_gt: z.string().regex(/^\d{1,4}$/).transform(Number).optional(),
       q: z.string().trim().min(2).max(120).optional() }), req.query);
     const { limit = 25, own, cursor, campus_id, programme_id, status, owner, waiting_days_gt, q } = filters;
@@ -185,9 +189,10 @@ export function applicationRoutes(router, secure, settings, documentView) {
       SELECT id,application_no FROM applications WHERE merged_into=$1
       UNION ALL SELECT a.id,a.application_no FROM applications a JOIN lineage l ON a.merged_into=l.id
     ) SELECT * FROM lineage ORDER BY application_no`,[row.id])).rows;
+    const decision = await decisionView(db,ctx,settings,row,intake,own,current);
     await audit(db,ctx,'application.read',type,row.id);
     return { ...appDetails(settings,row), documents: current, document_history: history, merged_applications: related || [], merge_reason: own ? undefined : row.merge_reason,
-      categories: category?.terms.codes ?? [], today: intake.today, is_open: intake.is_open, next_action: stateMessage(row,current) };
+      categories: category?.terms.codes ?? [], today: intake.today, is_open: intake.is_open, ...decision, next_action: stateMessage(row,current,decision,own) };
   }));
 
   router.patch('/applications/:id', secure(async (db, ctx, req) => {
@@ -226,15 +231,18 @@ export function applicationRoutes(router, secure, settings, documentView) {
     const { row } = await getApplication(db,ctx,parse(uuid,req.params.id),'reject',true);
     const body = parse(review,req.body);
     checkVersion(wantedVersion(req),row);
-    if (!['submitted','in_review'].includes(row.status)) {
+    if (!documentReviewStates.includes(row.status)) {
       throw new Problem(409,'INVALID_STATE','Only a submitted application can receive a final rejection.');
     }
+    if (row.recommended_by === ctx.actorId) throw forbidden(type,row.id,'SELF_APPROVAL');
+    if (await expiryFor(db,row.id)) throw new Problem(409,'DEADLINE_PASSED','The document deadline has passed.');
     if (await one(db, "SELECT id FROM private_files WHERE application_id=$1 AND status='pending' LIMIT 1", [row.id])) {
       throw new Problem(409,'UPLOAD_PENDING','Wait for the pending file checks before finalizing the decision.');
     }
     const updated = await one(db, `UPDATE applications SET status='rejected',rejected_at=clock_timestamp(),rejection_reason=$2,
       updated_at=clock_timestamp(),updated_by=$3,version=version+1 WHERE id=$1 RETURNING *`, [row.id,body.reason,ctx.actorId]);
-    await audit(db,ctx,'application.final_rejection',type,row.id);
+    await closeWaitingSpot(db,row.id);
+    await audit(db,ctx,'application.final_rejection',type,row.id,{ changes:body });
     return summary(updated);
   }));
 

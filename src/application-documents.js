@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import { audit } from './audit.js';
+import { documentReviewStates, expiryFor, invalidateRecommendation } from './admission-status.js';
 import { documentKind, mark, protect, reveal } from './admissions-fields.js';
 import { getApplication } from './applications.js';
 import { one } from './db.js';
@@ -103,6 +104,7 @@ export function documentRoutes(router,secure,settings,storage,rawParser) {
         if (!['draft','submitted','in_review'].includes(row.status) || row.anonymized_at) {
           throw new Problem(409,'INVALID_STATE','This application is closed for uploads.');
         }
+        if (await expiryFor(db,id)) throw new Problem(409,'DEADLINE_PASSED','The document or submission deadline has passed.');
         if (!row.checklist.includes(kind)) throw missing(type);
         const previous = await one(db,`SELECT ${docColumns} FROM ${docFrom}
           WHERE d.application_id=$1 AND d.kind=$2 AND d.replaced_at IS NULL`,[id,kind]);
@@ -124,9 +126,12 @@ export function documentRoutes(router,secure,settings,storage,rawParser) {
   },{ prepare:rawParser }));
 
   router.get('/application-documents/:id/content',secure(async (db,ctx,req) => {
-    const { doc } = await getDocument(db,ctx,parse(uuid,req.params.id),'access');
+    const { app,doc } = await getDocument(db,ctx,parse(uuid,req.params.id),'access');
     const bytes = await readyBytes(db,ctx,storage,doc);
-    if (!bytes) return missingFile(doc,ctx);
+    if (!bytes) {
+      if (!doc.replaced_at && documentReviewStates.includes(app.status)) await invalidateRecommendation(db,ctx,app);
+      return missingFile(doc,ctx);
+    }
     await audit(db,ctx,'document.file_read',type,doc.id);
     const pdf = doc.content_type === 'application/pdf';
     return { http: 200, body:bytes, headers: { 'Content-Type':doc.content_type,
@@ -138,11 +143,13 @@ export function documentRoutes(router,secure,settings,storage,rawParser) {
     const { app,doc } = await getDocument(db,ctx,parse(uuid,req.params.id),'decision');
     const body = parse(decision,req.body);
     checkVersion(wantedVersion(req),doc);
-    if (!['submitted','in_review'].includes(app.status) || doc.decision || doc.replaced_at || doc.unavailable_at) {
+    const revoking = doc.decision === 'verified' && body.decision === 'returned';
+    if (!documentReviewStates.includes(app.status) || (doc.decision && !revoking) || doc.replaced_at || doc.unavailable_at) {
       throw new Problem(409,'INVALID_STATE','Review the current upload after the application has been submitted.');
     }
-    let facts = null;
-    let digits = null;
+    if (await expiryFor(db,app.id)) throw new Problem(409,'DEADLINE_PASSED','The document deadline has passed.');
+    let facts = revoking ? doc.verified_fields : null;
+    let digits = revoking ? doc.identity_digits : null;
     if (body.decision === 'verified') {
       const { identity_last_four, ...supplied } = body.fields;
       if (doc.kind === 'mark_sheet' && (supplied.result === undefined || supplied.passed === undefined || !supplied.certificate_name)) {
@@ -159,13 +166,19 @@ export function documentRoutes(router,secure,settings,storage,rawParser) {
       facts = supplied;
       digits = protect(settings,ctx.organizationId,doc.id,'identity_digits',identity_last_four);
     }
-    if (!await readyBytes(db,ctx,storage,doc)) return missingFile(doc,ctx);
+    if (!revoking && !await readyBytes(db,ctx,storage,doc)) {
+      await invalidateRecommendation(db,ctx,app);
+      return missingFile(doc,ctx);
+    }
     const changed = await one(db,`UPDATE application_documents SET decision=$2,reviewed_by=$3,reviewed_at=clock_timestamp(),
       return_reason=$4,verified_fields=$5,identity_digits=$6,updated_at=clock_timestamp(),updated_by=$3,version=version+1
       WHERE id=$1 RETURNING version`,[doc.id,body.decision,ctx.actorId,body.reason ?? null,facts,digits]);
     if (app.status === 'submitted') await db.query(`UPDATE applications SET status='in_review',updated_at=clock_timestamp(),
       updated_by=$2,version=version+1 WHERE id=$1`,[app.id,ctx.actorId]);
-    await audit(db,ctx,'document.'+body.decision,type,doc.id,{ changes: { kind:doc.kind,application_id:app.id } });
+    if (revoking) await invalidateRecommendation(db,ctx,app);
+    await audit(db,ctx,'document.'+body.decision,type,doc.id,{
+      changes:{ kind:doc.kind,application_id:app.id,previous_decision:doc.decision,...(body.reason && { reason:body.reason }) }
+    });
     return { id:doc.id,version:changed.version,status:body.decision };
   }));
 }

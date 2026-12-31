@@ -1,3 +1,4 @@
+import { expireDueAdmissions } from './admission-status.js';
 import { audit } from './audit.js';
 import { one, transaction } from './db.js';
 import { missing, page, paginate, parse, Problem, uuid } from './errors.js';
@@ -12,7 +13,7 @@ const policies = {
   accounting_journal: { delays: [], recovery: 'Confirm the journal number with Accounts before replaying the exchange.' },
   legacy_exchange: { delays: [], recovery: 'Review the source rows with Accounts before replaying the exchange.' }
 };
-const builtIn = { 'file.store': 'storage', 'file.delete': 'storage', 'record.approved': 'internal', 'record.corrected': 'internal' };
+const builtIn = { 'file.store': 'storage', 'file.delete': 'storage', 'record.approved': 'internal', 'record.corrected': 'internal', student_enrolled:'internal' };
 const terminalCodes = new Set(['FILE_REJECTED', 'FILE_UNAVAILABLE', 'ADAPTER_UNCONFIGURED', 'MANUAL_REVIEW']);
 
 export class AdapterFailure extends Error {
@@ -176,6 +177,7 @@ async function finish(db, ctx, job, error) {
 
 export function makeWorker({ pool, adapters, report = () => {} }) {
   let lastCleanup = 0;
+  const lastAdmissionsExpiry = new Map();
   return async function runOnce({ batch = 10 } = {}) {
     const tenants = (await pool.query('SELECT id,system_actor_id FROM campus.tenant_directory ORDER BY id')).rows;
     const clean = Date.now() - lastCleanup > 3600000;
@@ -199,6 +201,11 @@ export function makeWorker({ pool, adapters, report = () => {} }) {
         return true;
       });
       if (!active) continue;
+      const lastExpiry = lastAdmissionsExpiry.get(tenant.id) ?? 0;
+      if (Date.now()-lastExpiry >= 5*60*1000) {
+        await expireDueAdmissions(run,ctx);
+        lastAdmissionsExpiry.set(tenant.id,Date.now());
+      }
       for (let index = 0; index < batch; index++) {
         const job = await run(db => loadJob(db, ctx.actorId));
         if (!job) break;

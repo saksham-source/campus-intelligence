@@ -3,6 +3,7 @@ import { fileURLToPath } from 'node:url';
 import express from 'express';
 import helmet from 'helmet';
 import { publicAdmissionsRoutes } from './admissions-public.js';
+import { admissionDecisionRoutes } from './admission-decisions.js';
 import { applicationRoutes } from './applications.js';
 import { documentRoutes, documentView } from './application-documents.js';
 import { campusMasterRoutes } from './campus-masters.js';
@@ -96,6 +97,7 @@ export function createApp({ pool, settings, storage, report = () => {}, register
   campusMasterRoutes(api, secure);
   enquiryRoutes(api, secure, settings);
   applicationRoutes(api, secure, settings, documentView);
+  admissionDecisionRoutes(api, secure, settings);
   documentRoutes(api, secure, settings, storage, rawFiles);
   campusReportRoutes(api, secure);
   retentionRoutes(api, secure, settings);

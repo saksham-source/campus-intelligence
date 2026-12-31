@@ -1,3 +1,5 @@
+import { admissionDecisionUI, applicationStages } from './admission-decisions.js';
+
 const documentNames = {
   mark_sheet:'Mark sheet', photo:'Applicant photo', identity:'Non-Aadhaar identification', transfer_certificate:'Transfer certificate'
 };
@@ -46,6 +48,8 @@ export function admissionsUI(ui) {
       headers.map(header => el('th',{ scope:'col' },header)))),
     el('tbody',{},rows.map(row => el('tr',{},row.map(value => el('td',{},value)))))));
   }
+
+  const decisions = admissionDecisionUI({ ...ui,table,details,checkbox,textArea,when,refresh });
 
   function download(blob, filename) {
     const url = URL.createObjectURL(blob);
@@ -139,7 +143,7 @@ export function admissionsUI(ui) {
         [action('Open application',() => refresh(tab,row.id))]));
     };
     if (!own) {
-      const stages = select('Stage','status',[['','All stages'],...['draft','submitted','in_review','rejected','merged']
+      const stages = select('Stage','status',[['','All stages'],...applicationStages
         .map(stage => [stage,stage.replaceAll('_',' ')])]);
       stages.querySelector('select').required = false;
       const filters = el('form',{ class:'compact-form' },field('Find name or application number','q',{ minlength:2,maxlength:120 }),
@@ -257,7 +261,7 @@ export function admissionsUI(ui) {
     return el('div',{},control,area);
   }
 
-  function documentDecision(doc, app, tab) {
+  function documentDecision(doc, app, tab, canVerify) {
     const title = docTitle(doc.kind);
     const verify = el('form',{},field('Name on the '+title.toLowerCase(),'certificate_name',
       { value:app.full_name,required:doc.kind==='mark_sheet' ? '' : null,minlength:2,maxlength:120 }),
@@ -286,7 +290,7 @@ export function admissionsUI(ui) {
       await refresh(tab,app.id);
       notice(title+' returned with instructions.');
     });
-    return stacked(verify,details('Return for replacement',returned));
+    return stacked(canVerify ? verify : null,details('Return for replacement',returned));
   }
 
   function uploadForm(kind, doc, app, tab) {
@@ -308,12 +312,14 @@ export function admissionsUI(ui) {
   }
 
   function documents(app, tab, own) {
-    const canUpload = !app.anonymized && ['draft','submitted','in_review'].includes(app.status)
+    const canUpload = !app.anonymized && !app.deadline_passed && ['draft','submitted','in_review'].includes(app.status)
       && (own ? has('applications.own.upload') : has('applications.manage'));
     const rows = app.checklist.map(kind => {
       const doc = app.documents.find(item => item.kind===kind);
       const label = docTitle(kind);
-      const review = doc?.status==='uploaded' && has('documents.decide') && ['submitted','in_review'].includes(app.status);
+      const canVerify = doc?.status==='uploaded';
+      const review = (canVerify || doc?.status==='verified') && !app.deadline_passed && has('documents.decide')
+        && ['submitted','in_review','eligible','not_eligible'].includes(app.status);
       return el('article',{ class:'entry' },el('div',{ class:'entry-heading' },el('h3',{},label),state(doc?.status ?? 'missing')),
         doc?.return_reason ? el('p',{},doc.return_reason) : null,
         doc?.photo_guidance ? details('Example of a clear photo',el('p',{},doc.photo_guidance),sampleCard()) : null,
@@ -322,7 +328,7 @@ export function admissionsUI(ui) {
         doc?.status==='unavailable' ? empty('Upload a replacement so staff can verify it.') : null,
         doc?.reviewed_at ? empty([doc.verifier,when(doc.reviewed_at),doc.identity_last_four && 'ID ending '+doc.identity_last_four].filter(Boolean).join(' · ')) : null,
         doc?.can_open || review ? el('div',{ class:'document-grid' },
-          doc.can_open ? preview(doc,label,tab,app.id) : null, review ? documentDecision(doc,app,tab) : null) : null,
+          doc.can_open ? preview(doc,label,tab,app.id) : null, review ? documentDecision(doc,app,tab,canVerify) : null) : null,
         doc?.status==='pending' ? action('Refresh file status',() => refresh(tab,app.id)) : null,
         canUpload && (!doc || doc.can_upload) ? uploadForm(kind,doc,app,tab) : null,
         canUpload && kind==='identity' && !doc ? details('Synthetic ID for the demo',sampleCard()) : null);
@@ -343,6 +349,11 @@ export function admissionsUI(ui) {
       controls(state(app.status),back(tab,'Back to applications')),
       el('p',{ class:'muted' },app.application_no),el('p',{},app.next_action),
       app.rejection_reason ? el('p',{},app.rejection_reason) : null,
+      app.information_request && ['in_review','submitted'].includes(app.status) ? el('p',{},app.information_request) : null,
+      app.closure_reason ? el('p',{},app.closure_reason) : null,
+      app.closure_deadline ? el('p',{},'Deadline passed '+when(app.closure_deadline)) : null,
+      ['draft','submitted','in_review'].includes(app.status) ? el('p',{ class:'muted' },
+        'Submit by '+app.submission_due_on+' · Documents due '+app.documents_due_on) : null,
       app.merge_reason ? el('p',{},app.merge_reason) : null,
       app.merged_into ? action('Open primary application',() => refresh(tab,app.merged_into)) : null,
       app.merged_applications.length ? details('Merged application histories',el('ul',{},app.merged_applications.map(item =>
@@ -354,14 +365,6 @@ export function admissionsUI(ui) {
         ['Address',app.address && Object.values(app.address).join(', ')],['Contact',contact]
       ]));
     if (app.status==='draft' && !app.is_open) record.append(empty('This intake is closed for draft changes and submission.'));
-    if (has('applications.reject') && ['submitted','in_review'].includes(app.status)) {
-      const form = el('form',{},textArea('Reason visible to the applicant','reason',reasonField),submitButton('Record final rejection'));
-      submitForm(form,async ({ reason }) => {
-        await api('/applications/'+id+'/reject',{ method:'POST',data:{ reason },version:app.version });
-        await refresh(tab,id);
-      });
-      summary.append(details('Record a final rejection',form));
-    }
     if (has('applications.manage') && !app.merged_into && !app.anonymized) {
       const area = stacked();
       summary.append(action('Check duplicate applications',async () => {
@@ -381,7 +384,7 @@ export function admissionsUI(ui) {
         }
       }),area);
     }
-    return stacked(summary,el('div',{ class:'application-layout' },record,documents(app,tab,own)));
+    return stacked(summary,decisions.render(app,tab,own),el('div',{ class:'application-layout' },record,documents(app,tab,own)));
   }
 
   async function enquiries(id) {
@@ -477,7 +480,8 @@ export function admissionsUI(ui) {
         intakes:[parent('Programme','programme_id','programmes'),name,
           field('Intake starts','starts_on',{ type:'date',required:'' }),
           field('Applications open','opens_on',{ type:'date',required:'' }),
-          field('Applications close','closes_on',{ type:'date',required:'' }),
+          field('Submission deadline','closes_on',{ type:'date',required:'' }),
+          field('Document completion deadline','documents_due_on',{ type:'date',required:'' }),
           checkbox('Publish for applications','public_open'),group('Required documents',...pickDocs)],
         sections:[parent('Intake','intake_id','intakes'),name,capacity],
         rooms:[parent('Campus','campus_id','campuses'),name,select('Room type','kind',[['classroom','Classroom'],['lab','Lab']]),capacity],

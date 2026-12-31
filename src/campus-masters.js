@@ -1,11 +1,12 @@
 import { z } from 'zod';
 import { audit } from './audit.js';
+import { feeTerms } from './admission-fees.js';
 import { checklist, mark } from './admissions-fields.js';
 import { one } from './db.js';
 import { checkVersion, forbidden, label, missing, parse, Problem, reason, uuid, wantedVersion } from './errors.js';
 import { requirePermission, requirePermissionScopes, requireResourcePermission, scopeSQL } from './permissions.js';
 
-export const intakeColumns = `i.*,i.starts_on::text AS starts_on,
+export const intakeColumns = `i.*,i.starts_on::text AS starts_on,coalesce(i.documents_due_on,i.closes_on)::text AS documents_due_on,
   (clock_timestamp() AT TIME ZONE o.timezone)::date::text AS today,
   (i.public_open AND (clock_timestamp() AT TIME ZONE o.timezone)::date BETWEEN i.opens_on AND i.closes_on) AS is_open`;
 
@@ -27,8 +28,11 @@ const masters = {
   campuses: { schema: z.strictObject({ name: label }) },
   departments: { schema: z.strictObject({ campus_id: uuid, name: label }), parent: ['campuses','campus_id'] },
   programmes: { schema: z.strictObject({ department_id: uuid, code, name: label }), parent: ['departments','department_id'] },
-  intakes: { schema: z.strictObject({ programme_id: uuid, name: label, ...dates, checklist, public_open: z.boolean() })
-    .refine(row => row.opens_on <= row.closes_on && row.closes_on <= row.starts_on, { path: ['closes_on'] }),
+  intakes: { schema: z.strictObject({ programme_id: uuid, name: label, ...dates, checklist, public_open: z.boolean(),
+    documents_due_on:z.iso.date().optional() })
+    .refine(row => row.opens_on <= row.closes_on && row.closes_on <= row.starts_on, { path: ['closes_on'] })
+    .refine(row => !row.documents_due_on || row.documents_due_on >= row.closes_on, { path:['documents_due_on'] })
+    .refine(row => row.checklist.includes('mark_sheet'), { path:['checklist'] }),
   parent: ['programmes','programme_id'] },
   sections: { schema: z.strictObject({ intake_id: uuid, name: label, capacity }), parent: ['intakes','intake_id'] },
   rooms: { schema: z.strictObject({ campus_id: uuid, name: label, kind: z.enum(['classroom','lab']), capacity }),
@@ -41,15 +45,13 @@ const distinct = values => new Set(values).size === values.length;
 const retentionTerms = z.strictObject({ months: z.number().int().min(1).max(1200) });
 const terms = {
   eligibility: z.strictObject({ minimum_age: z.number().int().min(1).max(100),
-    maximum_age: z.number().int().min(1).max(120), minimum_result: mark, requires_pass: z.boolean() })
+    maximum_age: z.number().int().min(1).max(120), minimum_result: mark, requires_pass: z.boolean(), age_on:z.iso.date().optional() })
     .refine(data => data.minimum_age <= data.maximum_age, { path: ['maximum_age'] }),
   category: z.strictObject({ codes: z.array(categoryCode).min(1).max(40).refine(distinct) }),
   reservation: z.strictObject({ shares: z.array(z.strictObject({ code: categoryCode, percent: mark })).max(40) })
     .refine(data => distinct(data.shares.map(share => share.code)) &&
       data.shares.reduce((sum, share) => sum + Math.round(share.percent * 100), 0) <= 10000, { path: ['shares'] }),
-  fee: z.strictObject({ currency: z.literal('INR'), lines: z.array(z.strictObject({
-    label, amount_paise: z.number().int().min(0).max(1000000000)
-  })).min(1).max(30) }),
+  fee: feeTerms,
   rejected_application: retentionTerms, student: retentionTerms, fee_record: retentionTerms
 };
 

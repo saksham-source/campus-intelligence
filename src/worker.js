@@ -20,7 +20,8 @@ try {
       ...storageAdapters(settings, storage),
       // The approval event is available for later modules; the foundation has no downstream side effects.
       'record.approved': async () => {},
-      'record.corrected': async () => {}
+      'record.corrected': async () => {},
+      student_enrolled: async () => {}
     }
   });
   log('worker.started');
