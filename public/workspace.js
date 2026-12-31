@@ -591,14 +591,21 @@ function showPublicAdmissions() {
 
 $('#open-public-admissions').addEventListener('click',showPublicAdmissions);
 
-if (location.hash.startsWith('#invite=')) {
+function showInvitationClaim() {
+  if (!location.hash.startsWith('#invite=') || app.user) return false;
   app.invitation = location.hash.slice(8);
   history.replaceState(null, '', '/');
   $('#signin-form').hidden = true;
   $('#invite-form').hidden = false;
   $('#open-public-admissions').hidden = true;
+  $('#public-admissions').hidden = true;
   $('#invite-form input').focus();
-} else {
+  notice('',false,authStatus);
+  return true;
+}
+
+window.addEventListener('hashchange',showInvitationClaim);
+if (!showInvitationClaim()) {
   try { await showWorkspace(await api('/me')); }
   catch (error) {
     showSignIn(error.code === 'SESSION_REQUIRED' ? '' : error.message);
