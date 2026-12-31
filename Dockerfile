@@ -7,7 +7,8 @@ RUN npm ci --omit=dev --no-audit
 
 FROM base AS runtime
 # The release process only needs Node and the locked application dependencies.
-RUN rm -rf /usr/local/lib/node_modules /usr/local/bin/npm /usr/local/bin/npx /usr/local/bin/corepack \
+RUN apk upgrade --no-cache \
+    && rm -rf /usr/local/lib/node_modules /usr/local/bin/npm /usr/local/bin/npx /usr/local/bin/corepack \
     /usr/local/bin/yarn /usr/local/bin/yarnpkg /opt/yarn-*
 WORKDIR /app
 COPY --from=dependencies --chown=node:node /app/node_modules ./node_modules
