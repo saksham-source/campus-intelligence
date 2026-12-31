@@ -1,0 +1,59 @@
+name: Verify foundation
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_HOST_AUTH_METHOD: trust
+          POSTGRES_DB: campus_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d campus_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      NODE_ENV: test
+      DATABASE_URL: postgres://campus_app@127.0.0.1:5432/campus_test
+      MIGRATION_DATABASE_URL: postgres://postgres@127.0.0.1:5432/campus_test
+      APP_ORIGIN: http://localhost:3000
+      S3_BUCKET: campus-private-test
+      FIELD_ACTIVE_KEY: ci
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 24
+          cache: npm
+      - name: Scan commits
+        run: |
+          docker run --rm -v "$PWD:/repo:ro" -e GIT_CONFIG_COUNT=1 \
+            -e GIT_CONFIG_KEY_0=safe.directory -e GIT_CONFIG_VALUE_0=/repo \
+            ghcr.io/gitleaks/gitleaks:v8.30.1 git --redact --log-opts=--all /repo
+      - run: npm ci
+      - run: npm run audit
+      - run: npm run check
+      - name: Prepare disposable database and secrets
+        env:
+          POSTGRES_CONTAINER: ${{ job.services.postgres.id }}
+        run: |
+          docker exec -i "$POSTGRES_CONTAINER" psql -U postgres -d campus_test -v ON_ERROR_STOP=1 < ops/test-role.sql
+          node scripts/ci-secrets.js >> "$GITHUB_ENV"
+      - run: npm run migrate
+      - run: npm run seed
+      - run: npm test
+      - name: Build and scan image
+        run: |
+          docker build -t campus-intelligence:verify .
+          docker save campus-intelligence:verify -o "$RUNNER_TEMP/campus-image.tar"
+          docker run --rm -v "$RUNNER_TEMP:/scan:ro" ghcr.io/aquasecurity/trivy:0.77.0 image             --input /scan/campus-image.tar --scanners vuln --severity HIGH,CRITICAL --exit-code 1

@@ -1,0 +1,18 @@
+name: Demo uptime
+on:
+  schedule:
+    - cron: "3-58/5 * * * *"
+  workflow_dispatch:
+permissions: {}
+jobs:
+  check:
+    if: vars.DEMO_HEALTH_URL != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    env:
+      DEMO_HEALTH_URL: ${{ vars.DEMO_HEALTH_URL }}
+    steps:
+      - name: Check independently over HTTPS
+        run: |
+          set -euo pipefail
+          curl --fail --silent --show-error --proto '=https' --max-time 20 --retry 2 "$DEMO_HEALTH_URL"             | jq -e '.status == "ok" and (.checks | .database and .worker and .storage)' > /dev/null

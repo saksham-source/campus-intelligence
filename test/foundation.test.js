@@ -1,0 +1,428 @@
+import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
+import { once } from 'node:events';
+import { after, before, test } from 'node:test';
+import { createApp } from '../src/app.js';
+import { config } from '../src/config.js';
+import { connect, one, transaction, verifyRuntimeRole } from '../src/db.js';
+import { AdapterFailure, makeWorker, publish } from '../src/jobs.js';
+import { requirePermission } from '../src/permissions.js';
+import { fieldAAD, seal, unseal } from '../src/security.js';
+import { storageAdapters } from '../src/storage.js';
+
+const settings = config();
+assert.equal(settings.NODE_ENV, 'test', 'Use a disposable test database with NODE_ENV=test');
+const pool = connect(settings.DATABASE_URL, settings);
+const owner = connect(process.env.MIGRATION_DATABASE_URL);
+const stored = new Map();
+const telemetry = [];
+const transient = new Set();
+const jobs = { payment: [], accounting: [] };
+const memoryStorage = {
+  async probe() {},
+  async store(file, data) {
+    if (transient.delete(file.id)) throw new Error('Simulated storage outage with private details');
+    stored.set(file.object_key, Buffer.from(data));
+  },
+  async remove(file) { stored.delete(file.object_key); },
+  async link(file) { return 'https://private-files.example/' + file.object_key + '?opaque=fixture'; }
+};
+const worker = makeWorker({
+  pool, report: event => telemetry.push(event), adapters: {
+    ...storageAdapters(settings, memoryStorage, async bytes => {
+      if (bytes.includes(Buffer.from('synthetic-rejected-marker'))) throw new AdapterFailure('FILE_REJECTED');
+    }),
+    'record.approved': async () => {},
+    'record.corrected': async () => {},
+    payment_gateway: async ({ idempotencyKey }) => {
+      jobs.payment.push(idempotencyKey);
+      if (jobs.payment.length === 1) throw new Error('Raw private provider details');
+    },
+    accounting_journal: async ({ idempotencyKey }) => {
+      jobs.accounting.push(idempotencyKey);
+      throw new AdapterFailure('MANUAL_REVIEW');
+    }
+  }
+});
+
+let server, base, malwa, riverdale, main, east, accounts;
+const browser = () => ({ cookies: new Map(), csrf: null, id: null });
+
+function expect(response, status, code) {
+  assert.equal(response.status, status, JSON.stringify(response.body));
+  if (code) assert.equal(response.body.error.code, code);
+  return response.body;
+}
+
+async function api(client, path, options = {}) {
+  const headers = {};
+  const method = options.method ?? 'GET';
+  if (client.cookies.size) headers.Cookie = [...client.cookies.entries()].map(pair => pair.join('=')).join('; ');
+  if (method !== 'GET') {
+    if (options.origin !== null) headers.Origin = options.origin ?? settings.APP_ORIGIN;
+    if (options.csrf !== null) headers['X-CSRF-Token'] = options.csrf ?? client.csrf ?? '';
+    if (options.body !== undefined || options.bytes) headers['Content-Type'] = options.type ?? 'application/json';
+  }
+  if (options.version) headers['If-Match'] = '"' + options.version + '"';
+  if (options.key) headers['Idempotency-Key'] = options.key;
+  const response = await fetch(base + '/api/v1' + path, {
+    method, headers, body: options.bytes ?? (options.body === undefined ? undefined : JSON.stringify(options.body))
+  });
+  for (const cookie of response.headers.getSetCookie()) {
+    const [pair] = cookie.split(';');
+    const index = pair.indexOf('=');
+    const key = pair.slice(0,index);
+    const value = pair.slice(index+1);
+    if (value) client.cookies.set(key,value);
+    else client.cookies.delete(key);
+  }
+  const body = response.status === 204 ? null : response.headers.get('content-type')?.includes('json') ? await response.json() : await response.text();
+  return { status: response.status, headers: response.headers, body };
+}
+
+async function signIn(user, organization = 'malwa', password = process.env.DEMO_PASSWORD, client = browser()) {
+  client.csrf = expect(await api(client, '/auth/csrf'),200).csrf_token;
+  const result = await api(client, '/auth/login', { method: 'POST', body: { organization, email: user + '@' + organization + '.example', password } });
+  if (result.status === 200) {
+    client.csrf = result.body.csrf_token;
+    client.id = result.body.id;
+  }
+  return { client, result };
+}
+
+async function staff(user, organization) {
+  const { client, result } = await signIn(user, organization);
+  expect(result,200);
+  return client;
+}
+
+const inTenant = (tenant, fn) => transaction(pool, tenant.id, fn);
+async function record(client, scope = main, office = 'admissions', extras = {}) {
+  const body = { title: 'Fixture ' + randomUUID(), office, campus_id: scope.campus_id, department_id: scope.id, ...extras };
+  return expect(await api(client, '/records', { method: 'POST', body, key: randomUUID() }),201);
+}
+
+before(async () => {
+  await verifyRuntimeRole(pool);
+  malwa = await one(pool, "SELECT * FROM campus.tenant_directory WHERE slug='malwa'");
+  riverdale = await one(pool, "SELECT * FROM campus.tenant_directory WHERE slug='riverdale'");
+  assert.ok(malwa && riverdale, 'Seed the test database first');
+  for (const tenant of [malwa,riverdale]) await inTenant(tenant, async db => {
+    await db.query('DELETE FROM login_attempts');
+    await db.query('DELETE FROM request_limits');
+  });
+  await pool.query('DELETE FROM campus.public_rate_limits');
+  [main,east,accounts] = await inTenant(malwa, async db => {
+    const scope = (department,campus) => one(db, `SELECT d.id,d.campus_id FROM departments d JOIN campuses c
+      ON (c.organization_id,c.id)=(d.organization_id,d.campus_id) WHERE d.name=$1 AND c.name=$2`, [department,campus]);
+    return Promise.all([scope('Computer Applications','Main Campus'),scope('Computer Applications','East Campus'),scope('Accounts','Main Campus')]);
+  });
+
+  server = createApp({
+    pool, settings, storage: memoryStorage, report: error => telemetry.push(error),
+    register(router, secure) {
+      router.post('/test-ai', secure(async (db, ctx) => {
+        requirePermission(ctx, 'admissions.ai');
+        return { accepted: true };
+      }, { ai: true }));
+    }
+  }).listen(0, '127.0.0.1');
+  await once(server,'listening');
+  base = 'http://127.0.0.1:' + server.address().port;
+});
+
+after(async () => {
+  if (server) await new Promise(resolve => server.close(resolve));
+  await Promise.all([pool.end(),owner.end()]);
+});
+
+test('PostgreSQL isolates connections and tenants and rejects cross-tenant keys and audit mutation', async () => {
+  const single = connect(settings.DATABASE_URL, { ...settings,max:1 });
+  try {
+    const a = await transaction(single, malwa.id, db => one(db, 'SELECT id FROM organizations'));
+    const b = await transaction(single, riverdale.id, db => one(db, 'SELECT id FROM organizations'));
+    assert.equal(a.id,malwa.id);
+    assert.equal(b.id,riverdale.id);
+    assert.equal(await one(single, 'SELECT id FROM campus.organizations'),undefined);
+  } finally { await single.end(); }
+  await assert.rejects(() => verifyRuntimeRole(owner), /restricted campus runtime/);
+  await assert.rejects(() => pool.query('DELETE FROM campus.audit_events'), { code: '42501' });
+  await assert.rejects(() => pool.query("UPDATE campus.audit_events SET action='rewritten'"), { code: '42501' });
+  const foreign = await inTenant(riverdale, db => one(db, 'SELECT id,campus_id FROM departments LIMIT 1'));
+  await assert.rejects(() => inTenant(malwa, db => db.query(`INSERT INTO office_records
+    (organization_id,campus_id,department_id,office,owner_id,title,created_by,updated_by)
+    VALUES ($1,$2,$3,'admissions',$4,'Cross tenant',$4,$4)`, [malwa.id,foreign.campus_id,foreign.id,malwa.system_actor_id])),
+    { code: '23503' });
+});
+
+test('sessions use secure cookies, strict origin and CSRF and end on logout', async () => {
+  const { client,result } = await signIn('admissions');
+  const body = expect(result,200);
+  const cookie = result.headers.getSetCookie().find(value => value.startsWith('__Host-ci-session='));
+  assert.match(cookie,/HttpOnly/i);
+  assert.match(cookie,/Secure/i);
+  assert.match(cookie,/SameSite=Strict/i);
+  assert.match(cookie,/Max-Age=36000/i);
+  assert.ok(new Date(body.expires_at) - Date.now() > 35990000);
+  expect(await api(client,'/me'),200);
+  expect(await api(client,'/auth/logout',{method:'POST',body:{},origin:'https://other.example'}),403,'ORIGIN_DENIED');
+  expect(await api(client,'/auth/logout',{method:'POST',body:{},origin:null}),403,'ORIGIN_DENIED');
+  expect(await api(client,'/auth/logout',{method:'POST',body:{},csrf:'invalid'}),403,'CSRF_DENIED');
+  expect(await api(client,'/auth/logout',{method:'POST',body:{}}),204);
+  expect(await api(client,'/me'),401,'SESSION_REQUIRED');
+  const denied = await inTenant(malwa, db => one(db, "SELECT count(*)::int AS count FROM audit_events WHERE actor_id=$1 AND action='access.denied'",[client.id]));
+  assert.ok(denied.count >= 3);
+});
+
+test('fifth failed login locks the identity for fifteen minutes with generic text', async () => {
+  let message;
+  for (let attempt = 1; attempt <= 5; attempt++) {
+    const { result } = await signIn('registrar-alt','riverdale','invalid-password');
+    const error = expect(result,attempt === 5 ? 423 : 401).error;
+    message ??= error.message;
+    assert.equal(error.message,message);
+    if (attempt === 5) assert.equal(result.headers.get('retry-after'),'900');
+  }
+  const { result } = await signIn('registrar-alt','riverdale');
+  assert.equal(expect(result,423,'LOGIN_LOCKED').error.message,message);
+  const unknown = await signIn('unknown-user','riverdale','invalid-password');
+  assert.equal(expect(unknown.result,401).error.message,message);
+  await inTenant(riverdale,db => db.query("UPDATE login_attempts SET locked_until=clock_timestamp()-interval '1 second' WHERE locked_until IS NOT NULL"));
+  await staff('registrar-alt','riverdale');
+});
+
+test('offices, departments and campuses scope record visibility, and prior write responses are idempotent', async () => {
+  const officer = await staff('admissions');
+  const otherTenant = await staff('admissions','riverdale');
+  const eastOfficer = await staff('admissions-east');
+  const registrar = await staff('registrar');
+  const accountant = await staff('accounts');
+  const body = { title: '=formula cell', office:'admissions',campus_id:main.campus_id,department_id:main.id,
+    identity_digits:'3817',guardian_phone:'+919800000001' };
+  const key = randomUUID();
+  const created = expect(await api(officer,'/records',{method:'POST',body,key}),201);
+  assert.equal(expect(await api(officer,'/records',{method:'POST',body,key}),201).id,created.id);
+  expect(await api(officer,'/records',{method:'POST',body:{...body,title:'Different title'},key}),422,'IDEMPOTENCY_MISMATCH');
+  expect(await api(eastOfficer,'/records/'+created.id),404);
+  expect(await api(otherTenant,'/records/'+created.id),404);
+  expect(await api(accountant,'/records/'+created.id),403);
+  expect(await api(officer,'/records',{method:'POST',body:{...body,department_id:accounts.id},key:randomUUID()}),403);
+  const crossCampus = await record(eastOfficer,east);
+  const pipeline = expect(await api(registrar,'/records?office=admissions&limit=100'),200);
+  assert.ok(pipeline.items.some(item => item.id===created.id));
+  assert.ok(pipeline.items.some(item => item.id===crossCampus.id));
+  const { title, identity_digits, guardian_phone } = expect(await api(officer,'/records/'+created.id),200);
+  assert.equal(title,body.title);
+  assert.equal(identity_digits,undefined);
+  assert.equal(guardian_phone,undefined);
+  const privateFields = expect(await api(officer,'/records/'+created.id+'/private-fields'),200);
+  assert.deepEqual(privateFields,{identity_digits:'•••• 3817',guardian_phone:body.guardian_phone});
+  const raw = await inTenant(malwa,db => one(db,'SELECT identity_digits,guardian_phone FROM office_records WHERE id=$1',[created.id]));
+  assert.ok(raw.identity_digits.ciphertext && raw.guardian_phone.tag);
+  assert.ok(!JSON.stringify(raw).includes(body.guardian_phone));
+  expect(await api(officer,'/exports/records',{method:'POST',body:{office:'admissions',purpose:'Management review'}}),403);
+  const csv = expect(await api(registrar,'/exports/records',{method:'POST',body:{office:'admissions',purpose:'Management review'}}),200);
+  assert.match(csv,/"'=formula cell"/);
+  assert.ok(csv.includes(crossCampus.id) && !csv.includes(body.guardian_phone));
+  const audit = await inTenant(malwa,db => one(db,"SELECT * FROM audit_events WHERE action='record.exported' AND actor_id=$1 ORDER BY occurred_at DESC LIMIT 1",[registrar.id]));
+  assert.equal(audit.purpose,'Management review');
+  assert.ok(audit.request_id);
+});
+
+test('named approvals are versioned, audit with the action, and corrections preserve the prior decision', async () => {
+  const officer = await staff('admissions');
+  const registrar = await staff('registrar');
+  const alternate = await staff('registrar-alt');
+  const draft = await record(officer);
+  const route = '/records/'+draft.id;
+  expect(await api(officer,route,{method:'PATCH',body:{title:'No version'}}),428);
+  const edited = expect(await api(officer,route,{method:'PATCH',version:draft.version,body:{title:'Edited draft'}}),200);
+  expect(await api(officer,route,{method:'PATCH',version:draft.version,body:{title:'Stale edit'}}),409,'VERSION_CHANGED');
+  expect(await api(officer,route+'/approvals',{method:'POST',version:edited.version,key:randomUUID(),body:{kind:'initial',approver_id:officer.id}}),403,'SELF_APPROVAL');
+  const payload = {kind:'initial',approver_id:registrar.id};
+  const key = randomUUID();
+  const pending = expect(await api(officer,route+'/approvals',{method:'POST',version:edited.version,key,body:payload}),201);
+  assert.equal(expect(await api(officer,route+'/approvals',{method:'POST',version:edited.version,key,body:payload}),201).id,pending.id);
+  const decisionPath = '/approvals/'+pending.id+'/decision';
+  expect(await api(alternate,decisionPath,{method:'POST',version:pending.version,body:{decision:'approve'}}),403,'NAMED_APPROVER_REQUIRED');
+  const decision = expect(await api(registrar,decisionPath,{method:'POST',version:pending.version,body:{decision:'approve'}}),200);
+  assert.equal(decision.record.status,'approved');
+  expect(await api(officer,route,{method:'PATCH',version:decision.record.version,body:{title:'Direct change'}}),409,'INVALID_STATE');
+  const correction = expect(await api(officer,route+'/approvals',{method:'POST',version:decision.record.version,key:randomUUID(),
+    body:{kind:'correction',approver_id:registrar.id,reason:'Correct source record',changes:{title:'Corrected draft',identity_digits:'1578'}}}),201);
+  assert.equal(expect(await api(officer,route),200).title,'Edited draft');
+  const corrected = expect(await api(registrar,'/approvals/'+correction.id+'/decision',{method:'POST',version:correction.version,body:{decision:'approve'}}),200);
+  assert.equal(corrected.record.title,'Corrected draft');
+  const original = await inTenant(malwa,db => one(db,"SELECT status FROM approvals WHERE id=$1",[pending.id]));
+  assert.equal(original.status,'approved');
+  const evidence = await inTenant(malwa,db => db.query('SELECT action,changes FROM audit_events WHERE object_id=ANY($1::uuid[])',[[pending.id,correction.id]]));
+  assert.ok(evidence.rows.some(event => event.action==='access.denied'));
+  assert.ok(evidence.rows.some(event => event.action==='approval.approved'));
+  assert.ok(evidence.rows.some(event => event.action==='correction.approved'));
+  assert.ok(!JSON.stringify(evidence.rows).includes('Corrected draft'));
+  const recallable = await record(officer);
+  const proposed = expect(await api(officer,'/records/'+recallable.id+'/approvals',{method:'POST',version:recallable.version,
+    key:randomUUID(),body:payload}),201);
+  expect(await api(officer,'/approvals/'+proposed.id+'/withdraw',{method:'POST',version:proposed.version,
+    body:{reason:'Revise the draft before decision'}}),204);
+  const recalled = expect(await api(officer,'/records/'+recallable.id),200);
+  assert.equal(recalled.status,'draft');
+  assert.equal(recalled.approvals[0].status,'withdrawn');
+  expect(await api(registrar,'/approvals/'+proposed.id+'/decision',{method:'POST',version:proposed.version,
+    body:{decision:'approve'}}),409,'VERSION_CHANGED');
+  expect(await api(officer,'/records/'+recallable.id,{method:'PATCH',version:recalled.version,body:{title:'Draft revision'}}),200);
+
+});
+
+test('a sensitive write rolls back if the same-transaction audit insert fails', async () => {
+  const officer = await staff('admissions');
+  const draft = await record(officer);
+  await owner.query("ALTER TABLE campus.audit_events ADD CONSTRAINT integration_test_audit CHECK (action <> 'record.updated') NOT VALID");
+  try {
+    expect(await api(officer,'/records/'+draft.id,{method:'PATCH',version:draft.version,body:{title:'Trace must commit'}}),503);
+    const unchanged = expect(await api(officer,'/records/'+draft.id),200);
+    assert.equal(unchanged.title,draft.title);
+    assert.equal(unchanged.version,draft.version);
+  } finally {
+    await owner.query('ALTER TABLE campus.audit_events DROP CONSTRAINT integration_test_audit');
+  }
+});
+
+test('administrators invite staff, cannot edit themselves, and existing sessions respect disable and grant expiry', async () => {
+  const admin = await staff('admin');
+  const users = expect(await api(admin,'/admin/users?limit=100'),200);
+  const self = users.items.find(user => user.id===admin.id);
+  expect(await api(admin,'/admin/users/'+self.id,{method:'PATCH',version:self.version,body:{grants:[{role:'registrar'}]}}),403,'SELF_USER_ADMIN');
+  expect(await api(admin,'/admin/users/'+self.id.toUpperCase(),{method:'PATCH',version:self.version,body:{grants:[{role:'registrar'}]}}),403,'SELF_USER_ADMIN');
+  assert.deepEqual(expect(await api(admin,'/me'),200).roles,['system_admin']);
+  const emailPrefix = 'invite-' + randomUUID().slice(0,8);
+  const invitation = expect(await api(admin,'/admin/users',{method:'POST',body:{name:'Synthetic Invite',email: emailPrefix+'@malwa.example',
+    department_id:main.id,grants:[{role:'admissions',campus_id:main.campus_id,department_id:main.id}]}}),201);
+  const invited = browser();
+  invited.csrf = expect(await api(invited,'/auth/csrf'),200).csrf_token;
+  const password = randomUUID();
+  const secret = new URL(invitation.invitation.url).hash.slice(8);
+  expect(await api(invited,'/auth/claim-invitation',{method:'POST',body:{invitation:secret,password}}),204);
+  invited.csrf = expect(await api(invited,'/auth/csrf'),200).csrf_token;
+  expect(await api(invited,'/auth/claim-invitation',{method:'POST',body:{invitation:secret,password}}),400,'INVALID_INVITE');
+  const { result } = await signIn(emailPrefix,'malwa',password,invited);
+  expect(result,200);
+  assert.equal(invited.id,invitation.user.id);
+  const changed = expect(await api(admin,'/admin/users/'+invited.id,{method:'PATCH',version:2,body:{
+    department_id:east.id,grants:[{role:'admissions',campus_id:east.campus_id,department_id:east.id,ends_at:new Date(Date.now()+60000).toISOString()}]
+  }}),200);
+  const me = expect(await api(invited,'/me'),200);
+  assert.equal(me.grants[0].campus_id,east.campus_id);
+  await inTenant(malwa,db=>db.query("UPDATE role_grants SET ends_at=clock_timestamp()-interval '1 second' WHERE user_id=$1",[invited.id]));
+  expect(await api(invited,'/me'),401,'SESSION_REQUIRED');
+  const restored = expect(await api(admin,'/admin/users/'+invited.id,{method:'PATCH',version:changed.version,body:{
+    grants:[{role:'admissions',campus_id:east.campus_id,department_id:east.id}]
+  }}),200);
+  expect(await api(invited,'/me'),200);
+  expect(await api(admin,'/admin/users/'+invited.id,{method:'PATCH',version:restored.version,body:{status:'disabled'}}),200);
+  expect(await api(invited,'/me'),401,'SESSION_REQUIRED');
+  expect(await api(admin,'/records?office=admissions'),403);
+  const denial = await inTenant(malwa,db=>one(db,"SELECT action FROM audit_events WHERE object_id=$1 AND action='access.denied' LIMIT 1",[self.id]));
+  assert.equal(denial.action,'access.denied');
+});
+
+test('an accepted upload is scanned and retried durably, and signed links are scoped and audited', async () => {
+  const officer = await staff('admissions');
+  const accountant = await staff('accounts');
+  const outsider = await staff('admissions','riverdale');
+  const draft = await record(officer);
+  const path = '/records/'+draft.id+'/files';
+  const upload = bytes => api(officer,path,{method:'POST',type:'application/pdf',bytes,version:draft.version,key:randomUUID()});
+  expect(await upload(Buffer.from('not a pdf')),422,'INVALID_FILE');
+  const queued = expect(await upload(Buffer.from('%PDF-1.7 synthetic fixture')),202);
+  const filePath = '/files/'+queued.file.id+'/access';
+  expect(await api(officer,filePath,{method:'POST',body:{}}),409,'FILE_NOT_READY');
+  transient.add(queued.file.id);
+  await worker({batch:50});
+  const retry = expect(await api(officer,'/jobs/'+queued.job_id),200);
+  assert.equal(retry.status,'retry');
+  assert.equal(retry.max_retries,2);
+  assert.equal(retry.last_error,'TEMPORARY_UNAVAILABLE');
+  await inTenant(malwa,db=>db.query('UPDATE jobs SET available_at=now() WHERE id=$1',[queued.job_id]));
+  await worker({batch:50});
+  assert.equal(expect(await api(officer,'/jobs/'+queued.job_id),200).status,'succeeded');
+  expect(await api(outsider,filePath,{method:'POST',body:{}}),404);
+  expect(await api(accountant,filePath,{method:'POST',body:{}}),403);
+  const signed = expect(await api(officer,filePath,{method:'POST',body:{}}),200);
+  assert.equal(signed.expires_in,300);
+  assert.equal(new URL(signed.url).origin,'https://private-files.example');
+  const raw = await inTenant(malwa,db=>one(db,'SELECT object_key FROM private_files WHERE id=$1',[queued.file.id]));
+  assert.ok(stored.has(raw.object_key));
+  expect(await api(officer,'/records/'+draft.id,{method:'DELETE',version:draft.version}),204);
+  expect(await api(officer,filePath,{method:'POST',body:{}}),404);
+  await worker({batch:50});
+  assert.ok(!stored.has(raw.object_key));
+  const audit = await inTenant(malwa,db=>db.query('SELECT action FROM audit_events WHERE object_id=$1',[queued.file.id]));
+  assert.ok(audit.rows.some(row=>row.action==='file.access_granted'));
+  assert.ok(audit.rows.some(row=>row.action==='access.denied'));
+  assert.ok(audit.rows.some(row=>row.action==='file.object_deleted'));
+  const rejectedDraft = await record(officer);
+  const rejected = expect(await api(officer,'/records/'+rejectedDraft.id+'/files',{
+    method:'POST',type:'application/pdf',bytes:Buffer.from('%PDF-1.7 synthetic-rejected-marker'),version:rejectedDraft.version,key:randomUUID()
+  }),202);
+  await worker({batch:50});
+  const failed = expect(await api(officer,'/jobs/'+rejected.job_id),200);
+  assert.equal(failed.status,'failed');
+  assert.equal(failed.last_error,'FILE_REJECTED');
+  assert.equal(failed.alert_status,'open');
+  expect(await api(officer,'/jobs/'+rejected.job_id+'/retry',{method:'POST',body:{}}),409,'JOB_NOT_RETRYABLE');
+});
+
+test('integration policies keep the original job identity and route manual failures to Accounts', async () => {
+  const accountant = await staff('accounts');
+  const outsider = await staff('admissions');
+  const object = await record(accountant, accounts, 'accounts');
+  const ctx = {organizationId:malwa.id,actorId:accountant.id,requestId:randomUUID()};
+  const scope = {office:'accounts',campus_id:accounts.campus_id,department_id:accounts.id};
+  const gateway = await inTenant(malwa,db=>publish(db,ctx,scope,'payment_gateway',object.id,'gateway:'+object.id,{dispatch:true}));
+  const exchange = await inTenant(malwa,db=>publish(db,ctx,scope,'accounting_journal',object.id,'journal:'+object.id,{dispatch:true}));
+  await worker({batch:50});
+  const waiting = expect(await api(accountant,'/jobs/'+gateway.job_id),200);
+  assert.equal(waiting.max_retries,5);
+  assert.equal(waiting.status,'retry');
+  const manual = expect(await api(accountant,'/jobs/'+exchange.job_id),200);
+  assert.equal(manual.max_retries,0);
+  assert.equal(manual.status,'failed');
+  assert.equal(manual.alert_status,'open');
+  assert.match(manual.recovery,/journal number/);
+  expect(await api(outsider,'/jobs/'+exchange.job_id),404);
+  await inTenant(malwa,db=>db.query('UPDATE jobs SET available_at=now() WHERE id=$1',[gateway.job_id]));
+  await worker({batch:50});
+  assert.equal(expect(await api(accountant,'/jobs/'+gateway.job_id),200).status,'succeeded');
+  assert.deepEqual(jobs.payment,[gateway.job_id,gateway.job_id]);
+  assert.deepEqual(jobs.accounting,[exchange.job_id]);
+  assert.ok(!JSON.stringify(telemetry).includes('private provider details'));
+  const health = await fetch(base+'/healthz');
+  assert.equal(health.status,200);
+  assert.deepEqual((await health.json()).checks,{database:true,worker:true,storage:true});
+});
+
+test('AI quota and authenticated request quota apply across concurrent session requests', async () => {
+  const office = await staff('admissions','riverdale');
+  const ai = await Promise.all(Array.from({length:11},()=>api(office,'/test-ai',{method:'POST',body:{}})));
+  assert.equal(ai.filter(response=>response.status===200).length,10);
+  assert.equal(ai.filter(response=>response.status===429).length,1);
+  const teacher = await staff('department','riverdale');
+  for (let batch=0; batch<6; batch++) {
+    const requests = await Promise.all(Array.from({length:20},()=>api(teacher,'/me')));
+    assert.ok(requests.every(response=>response.status===200));
+  }
+  const blocked = await api(teacher,'/me');
+  expect(blocked,429,'RATE_LIMITED');
+  assert.equal(blocked.headers.get('retry-after'),'60');
+});
+
+test('field encryption binds the ciphertext to its organization, record and field', () => {
+  const record = randomUUID();
+  const aad = fieldAAD(malwa.id,record,'guardian_phone');
+  const original = seal(settings,'+919800000001',aad);
+  assert.equal(unseal(settings,original,aad).toString(),'+919800000001');
+  assert.throws(()=>unseal(settings,original,fieldAAD(riverdale.id,record,'guardian_phone')));
+  assert.throws(()=>unseal(settings,original,fieldAAD(malwa.id,randomUUID(),'guardian_phone')));
+  assert.throws(()=>unseal(settings,original,fieldAAD(malwa.id,record,'bank_reference')));
+});

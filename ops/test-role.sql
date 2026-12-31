@@ -1,0 +1,4 @@
+-- Disposable local/CI PostgreSQL only. Provision a password or IAM credential for hosted deployments.
+CREATE ROLE campus_runtime NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS;
+CREATE ROLE campus_app LOGIN INHERIT NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS;
+GRANT campus_runtime TO campus_app;

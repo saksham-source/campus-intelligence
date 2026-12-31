@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <title>Campus Intelligence</title>
+  <link rel="stylesheet" href="/styles.css">
+  <script type="module" src="/workspace.js"></script>
+</head>
+<body>
+  <a class="skip" href="#main">Skip to main content</a>
+  <div class="layout" id="layout">
+    <aside class="rail" id="rail" hidden>
+      <a href="/" class="wordmark"><span class="mark" aria-hidden="true">CI</span><span>Campus<br>Intelligence</span></a>
+      <p id="organization" class="institution"></p>
+      <nav id="navigation" aria-label="Office workspace"></nav>
+      <div class="identity" id="identity"></div>
+    </aside>
+    <main id="main" tabindex="-1">
+      <div class="auth-shell" id="signin">
+        <div class="auth-brand">
+          <span class="mark" aria-hidden="true">CI</span>
+          <div>
+            <p class="overline">Staff workspace</p>
+            <div class="brand-title">Campus<br>Intelligence</div>
+          </div>
+        </div>
+        <div class="auth-content">
+          <form id="signin-form">
+            <h1>Sign in</h1>
+            <label>Organization <input name="organization" autocomplete="organization" autocapitalize="none" required pattern="[a-z0-9][a-z0-9-]{0,62}"></label>
+            <label>Email <input name="email" type="email" autocomplete="username" required maxlength="254"></label>
+            <label>Password <input name="password" type="password" autocomplete="current-password" required maxlength="128"></label>
+            <button class="primary" type="submit">Sign in</button>
+          </form>
+          <form id="invite-form" hidden>
+            <h1>Accept invitation</h1>
+            <label>Choose a password <input name="password" type="password" autocomplete="new-password" required minlength="12" maxlength="128"></label>
+            <p class="muted">Use at least 12 characters.</p>
+            <button class="primary" type="submit">Set password</button>
+          </form>
+          <p class="feedback" id="auth-status" role="status"></p>
+        </div>
+      </div>
+      <div class="workspace" id="workspace" hidden>
+        <header class="workspace-header">
+          <p class="overline" id="section-label">Staff workspace</p>
+          <h1 id="page-title" tabindex="-1"></h1>
+        </header>
+        <p id="feedback" class="feedback" role="status"></p>
+        <section id="content" aria-labelledby="page-title"></section>
+      </div>
+    </main>
+  </div>
+</body>
+</html>
