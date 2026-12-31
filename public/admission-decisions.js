@@ -1,5 +1,3 @@
-import { applicantText,voiceInput } from './applicant-language.js';
-
 const reviewStates = ['submitted','in_review','eligible','not_eligible'];
 export const applicationStages = ['draft',...reviewStates,'offered','accepted','enrolled','rejected','withdrawn','expired','merged'];
 
@@ -9,7 +7,7 @@ const reasonAttrs = { required:'',minlength:5,maxlength:500 };
 
 export function admissionDecisionUI(ui) {
   const { element:el,api,has,action,notice,submitForm,submitButton,field,select,panel,table,state,details,
-    checkbox,textArea,empty,when,refresh } = ui;
+    checkbox,textArea,empty,when,refresh,applicantText=value=>value,voiceInput=()=>null } = ui;
 
   function post(app, verb, data) {
     return api('/applications/'+app.id+'/'+verb,{ method:'POST',version:app.version,data });

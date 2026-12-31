@@ -27,14 +27,14 @@
           </div>
         </div>
         <div class="auth-content">
-          <form id="signin-form">
+          <form method="post" id="signin-form">
             <h1>Sign in</h1>
             <label>Organization <input name="organization" autocomplete="organization" autocapitalize="none" required pattern="[a-z0-9][a-z0-9\-]{0,62}"></label>
             <label>Email <input name="email" type="email" autocomplete="username" required maxlength="254"></label>
             <label>Password <input name="password" type="password" autocomplete="current-password" required maxlength="128"></label>
             <button class="primary" type="submit">Sign in</button>
           </form>
-          <form id="invite-form" hidden>
+          <form method="post" id="invite-form" hidden>
             <h1>Accept invitation</h1>
             <label>Choose a password <input name="password" type="password" autocomplete="new-password" required minlength="12" maxlength="128"></label>
             <p class="muted">Use at least 12 characters.</p>
