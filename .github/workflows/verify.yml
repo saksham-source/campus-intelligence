@@ -54,6 +54,13 @@ jobs:
       - run: npm test
       - name: Build release image
         run: docker build -t campus-intelligence:verify .
+      - name: Verify runtime image
+        run: |
+          docker run --rm campus-intelligence:verify --input-type=module -e '
+            import { hashPassword, verifyPassword } from "./src/security.js";
+            const fixture = "synthetic-image-check";
+            if (process.getuid() === 0 || !(await verifyPassword(await hashPassword(fixture), fixture))) process.exit(1);
+          '
       - name: Scan release image
         run: |
           docker save campus-intelligence:verify -o "$RUNNER_TEMP/campus-image.tar"

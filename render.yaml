@@ -14,7 +14,7 @@ services:
   - type: worker
     name: campus-intelligence-worker
     runtime: docker
-    dockerCommand: node src/worker.js
+    dockerCommand: src/worker.js
     plan: 0.5c-512mb
     autoDeployTrigger: checksPass
     envVars:
