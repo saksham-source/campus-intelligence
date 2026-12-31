@@ -124,3 +124,18 @@ button[aria-pressed=true], .chip[data-state=verified], .chip[data-state=complete
 @media (max-width: 630px) {
   .document-grid, .form-pair { grid-template-columns: minmax(0,1fr); }
 }
+
+.admissions-board { display:grid; grid-auto-flow:column; grid-auto-columns:minmax(16rem,1fr); gap:1rem;
+  overflow-x:auto; padding:0 0 .85rem; align-items:start; }
+.admissions-board[data-single=true] { grid-auto-columns:minmax(0,1fr); }
+.admissions-board .panel { min-width:0; padding:1rem; }
+.admissions-board[data-single=true] .panel > div { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,18rem),1fr)); gap:.75rem; }
+.board-card { min-width:0; overflow-wrap:anywhere; }
+.board-card .chip { flex-shrink:0; }
+.section-tabs { display:flex; flex-wrap:wrap; gap:.25rem; border-bottom:1px solid var(--line,#d4ddd8); }
+.section-tabs a { color:inherit; padding:.65rem 1rem; text-decoration:none; border-bottom:2px solid transparent; }
+.section-tabs a[aria-current=page] { border-bottom-color:currentColor; font-weight:700; }
+.data-table td small { display:block; overflow-wrap:anywhere; }
+.voice-control { display:flex; flex-wrap:wrap; gap:.5rem; align-items:center; }
+.voice-control small { font-size:.875rem; }
+.document-preview a { display:inline-block; margin-right:.75rem; }

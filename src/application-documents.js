@@ -16,7 +16,7 @@ const fields = z.strictObject({
   identity_last_four: z.string().regex(/^\d{4}$/).optional(), name_comparison_confirmed: z.boolean().optional()
 });
 const decision = z.discriminatedUnion('decision',[
-  z.strictObject({ decision: z.literal('verified'), fields }),
+  z.strictObject({ decision: z.literal('verified'), fields,suggestion_call_id:uuid.optional() }),
   z.strictObject({ decision: z.literal('returned'), reason })
 ]);
 
@@ -42,7 +42,7 @@ function docView(settings, row, own) {
     version: row.version, created_at: row.created_at, reviewed_at: row.reviewed_at, verifier: own ? undefined : row.verifier,
     is_current: !row.replaced_at, unavailable_at: row.unavailable_at, return_reason: row.return_reason,
     verified_fields: row.verified_fields,
-    identity_last_four: own ? undefined : reveal(settings,row,'identity_digits'),
+    identity_last_four: own || row.kind!=='identity' ? undefined : reveal(settings,row,'identity_digits'),
     can_open: row.file_status === 'ready' && !row.unavailable_at && (!own || !row.replaced_at),
     can_upload: ['returned','unavailable','failed'].includes(state),
     processing_error: ['failed','retry'].includes(row.job_status) ? row.last_error : null,
@@ -151,7 +151,19 @@ export function documentRoutes(router,secure,settings,storage,rawParser) {
     let facts = revoking ? doc.verified_fields : null;
     let digits = revoking ? doc.identity_digits : null;
     if (body.decision === 'verified') {
+      if (body.suggestion_call_id && !await one(db,`SELECT id FROM ai_calls WHERE id=$1 AND document_id=$2
+        AND validation='valid' AND actor_id=$3`,[body.suggestion_call_id,doc.id,ctx.actorId])) {
+        throw new Problem(422,'SUGGESTION_NOT_AVAILABLE','Open the suggestion for this upload or verify using manual entry.');
+      }
       const { identity_last_four, ...supplied } = body.fields;
+      if (supplied.issue_date && await one(db,`SELECT 1 FROM organizations
+        WHERE $1::date>(statement_timestamp() AT TIME ZONE timezone)::date`,[supplied.issue_date])) {
+        throw new Problem(422,'INVALID_ISSUE_DATE','Enter the issue date shown on the document.',
+          { fields:{ issue_date:'future_date' } });
+      }
+      if (doc.kind!=='mark_sheet' && (supplied.result!==undefined || supplied.passed!==undefined)) {
+        throw new Problem(422,'INVALID_DOCUMENT_FACTS','Class 12 marks belong on the mark sheet.');
+      }
       if (doc.kind === 'mark_sheet' && (supplied.result === undefined || supplied.passed === undefined || !supplied.certificate_name)) {
         throw new Problem(422,'VERIFICATION_FIELDS_REQUIRED','Enter the certificate name, result and pass status from the mark sheet.');
       }
@@ -171,13 +183,14 @@ export function documentRoutes(router,secure,settings,storage,rawParser) {
       return missingFile(doc,ctx);
     }
     const changed = await one(db,`UPDATE application_documents SET decision=$2,reviewed_by=$3,reviewed_at=clock_timestamp(),
-      return_reason=$4,verified_fields=$5,identity_digits=$6,updated_at=clock_timestamp(),updated_by=$3,version=version+1
-      WHERE id=$1 RETURNING version`,[doc.id,body.decision,ctx.actorId,body.reason ?? null,facts,digits]);
+      return_reason=$4,verified_fields=$5,identity_digits=$6,suggestion_call_id=coalesce($7,suggestion_call_id),updated_at=clock_timestamp(),updated_by=$3,version=version+1
+      WHERE id=$1 RETURNING version`,[doc.id,body.decision,ctx.actorId,body.reason ?? null,facts,digits,body.suggestion_call_id ?? null]);
     if (app.status === 'submitted') await db.query(`UPDATE applications SET status='in_review',updated_at=clock_timestamp(),
       updated_by=$2,version=version+1 WHERE id=$1`,[app.id,ctx.actorId]);
     if (revoking) await invalidateRecommendation(db,ctx,app);
     await audit(db,ctx,'document.'+body.decision,type,doc.id,{
-      changes:{ kind:doc.kind,application_id:app.id,previous_decision:doc.decision,...(body.reason && { reason:body.reason }) }
+      changes:{ kind:doc.kind,application_id:app.id,previous_decision:doc.decision,...(body.suggestion_call_id && { suggestion_call_id:body.suggestion_call_id }),
+        ...(body.reason && { reason:body.reason }) }
     });
     return { id:doc.id,version:changed.version,status:body.decision };
   }));

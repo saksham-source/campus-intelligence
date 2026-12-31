@@ -1,3 +1,4 @@
+import { applicantLanguage,applicantText } from './applicant-language.js';
 import { admissionsUI } from './admissions.js';
 
 const $ = selector => document.querySelector(selector);
@@ -7,9 +8,9 @@ const authStatus = $('#auth-status');
 const app = { user: null, challenge: null, invitation: null, tab: null, record: null, sequence: 0, fieldSequence: 0 };
 const labels = {
   admissions: 'Admissions', accounts: 'Accounts', approvals: 'Approvals', jobs: 'Jobs and alerts',
-  users: 'Staff accounts', audit: 'Audit history', overview: 'Overview',
+  users: 'Users', audit: 'History', overview: 'Overview', administration: 'Administration',
   enquiries: 'Enquiries', applications: 'Applications', 'my-applications': 'My applications',
-  masters: 'Campus masters', rules: 'Approved settings', reports: 'Campus reports', retention: 'Records retention'
+  masters: 'Programmes', fees:'Fee structures', rules: 'Rules', reports: 'Campus reports', retention: 'Records retention'
 };
 const roleNames = {
   system_admin: 'System administrator', admissions: 'Admissions officer', admissions_head: 'Admissions head',
@@ -147,14 +148,14 @@ function entry(title, description, status, controls) {
     controls?.length ? element('div', { class: 'controls' }, controls) : null);
 }
 
-async function appendPages(list, path, render, cursor) {
+async function appendPages(list,path,render,cursor,t=value=>value) {
   const page = await api(path + (cursor ? (path.includes('?') ? '&' : '?') + 'cursor=' + encodeURIComponent(cursor) : ''));
-  const next = page.next_cursor && action('Load more', async () => {
-    await appendPages(list, path, render, page.next_cursor);
+  const next = page.next_cursor && action(t('Load more'), async () => {
+    await appendPages(list,path,render,page.next_cursor,t);
     next.remove();
   });
   list.append(...page.items.map(render), ...(next ? [next] : []));
-  if (!cursor && !page.items.length) list.append(empty('No records to display.'));
+  if (!cursor && !page.items.length) list.append(empty(t('No records to show.')));
 }
 
 async function loadOffice(office) {
@@ -321,17 +322,22 @@ function privateFields(office) {
   ];
 }
 
-async function loadApprovals() {
+async function loadApprovals(destination='approvals') {
+  if (destination===null) destination='approvals';
   const list = panel('Awaiting your decision');
   await appendPages(list, '/approvals', row => {
+    if (row.kind==='admission_offer') return element('article',{ class:'entry' },
+      element('h3',{},row.title),empty('Admissions recommendation'),
+      action('Open recommendation',() => navigate('applications',row.record_id,true)));
     const form = element('form', {},
       select('Decision', 'decision', [['approve','Approve'],['reject','Reject']]),
       field('Decision reason (required for rejection)', 'reason', { minlength: 5, maxlength: 500 }),
       submitButton('Save decision'));
     submitForm(form, async data => {
-      await api('/approvals/' + row.id + '/decision', { method: 'POST', data: nonempty(data), version: row.version });
-      await navigate('approvals');
-      notice('Decision saved.');
+      const result = await api('/approvals/' + row.id + '/decision', { method: 'POST', data: nonempty(data), version: row.version });
+      if (result.application?.status==='offered') await navigate('applications',result.application.id,true);
+      else await navigate(destination);
+      notice(data.decision==='approve' ? 'Approval completed.' : 'Rejection recorded.');
     });
     return element('div', { class: 'entry' },
       element('h3', {}, row.title),
@@ -373,7 +379,7 @@ function manageForm(structure, user) {
   function addGrant(grant = {}) {
     const group = element('fieldset', {},
       element('legend', {}, 'Role grant'),
-      select('Role', 'role', Object.entries(roleNames), grant.role),
+      select('Role','role',[['','Choose a role'],...Object.entries(roleNames)],grant.role ?? ''),
       select('Grant campus', 'campus', [...all,...choices], grant.campus_id ?? ''),
       department('scope', grant.department_id, structure.departments.filter(row => row.campus_id === grant.campus_id)),
       field('Access ends (your local time)', 'end', { type: 'datetime-local', value: localTime(grant.ends_at) }),
@@ -403,20 +409,25 @@ function manageForm(structure, user) {
     if (user) {
       await api('/admin/users/' + user.id, { method: 'PATCH', data: body, version: user.version });
       await navigate('users');
-      notice('Staff access updated.');
+      notice('Staff access updated. '+accessExpiry(roleGrants));
     } else {
       const result = await api('/admin/users', { method: 'POST', data: { ...body, email: data.email } });
       await navigate('users');
-      showInvitation(result.invitation);
+      showInvitation(result.invitation,roleGrants);
     }
   });
   return form;
 }
 
-function showInvitation(invitation) {
+function accessExpiry(grants) {
+  const dates = grants.filter(row => row.ends_at).map(row => (roleNames[row.role] ?? row.role)+' ends '+date(row.ends_at));
+  return dates.length ? dates.join(' · ')+'.' : 'No access expiry is set.';
+}
+
+function showInvitation(invitation,grants=null) {
   const link = element('output', {}, invitation.url);
   const card = panel('Invitation link', empty('Share privately with the invited staff member. Expires ' + date(invitation.expires_at) + '.'),
-    link, action('Copy invitation', async () => {
+    grants ? empty(accessExpiry(grants)) : null,link, action('Copy invitation', async () => {
       await navigator.clipboard.writeText(invitation.url);
       notice('Invitation copied.');
     }));
@@ -427,6 +438,11 @@ function showInvitation(invitation) {
 async function loadUsers() {
   const structure = await api('/structure');
   const list = panel('Staff directory');
+  const budget = element('div',{ role:'status' });
+  void api('/ai/budget').then(value => {
+    if (value.state==='warning' || value.state==='paused') budget.append(empty(
+      'Document reader daily budget is '+value.state+' · '+(value.used_paise/100).toFixed(2)+' / ₹'+(value.budget_paise/100).toFixed(2)));
+  },error => budget.append(empty('Document reader budget unavailable. '+error.message)));
   const editor = panel('Invite staff', manageForm(structure));
   await appendPages(list, '/admin/users', user => entry(user.name,
     user.email + ' · ' + user.grants.map(grant => (roleNames[grant.role] ?? grant.role)
@@ -448,35 +464,111 @@ async function loadUsers() {
         notice('Staff access disabled.');
       }, 'danger')
     ]));
-  return element('div', { class: 'split' }, list, editor);
+  return element('div',{ class:'stack' },budget,element('div',{ class:'split' },list,editor));
 }
 
-async function loadAudit() {
-  const list = panel('Recent activity');
-  await appendPages(list, '/admin/audit', row => element('details', { class: 'entry' },
-    element('summary', {}, row.action.replaceAll(/[._]/g,' ') + ' · ' + date(row.occurred_at)),
-    element('p', { class: 'muted' }, 'Actor ' + row.actor_id + ' · Request ' + row.request_id),
-    element('p', {}, row.object_type + (row.object_id ? ' · ' + row.object_id : '')),
-    row.purpose ? element('p', {}, 'Purpose: ' + row.purpose) : null,
-    element('pre', {}, JSON.stringify(row.changes, null, 2))));
-  return list;
+function historyTable(headers,rows) {
+  return element('div',{ class:'table-wrap' },element('table',{ class:'data-table' },
+    element('thead',{},element('tr',{},headers.map(label => element('th',{ scope:'col' },label)))),
+    element('tbody',{},rows)));
+}
+
+function loadAudit() {
+  const results = element('div',{ role:'region','aria-label':'History results' });
+  const filters = element('form',{ class:'compact-form' },field('Person ID','actor',{ maxlength:36 }),
+    select('Office','office',[['','All offices'],['admissions','Admissions'],['accounts','Accounts'],
+      ['administration','Administration'],['timetable','Timetable'],['campus_desk','Campus Desk'],
+      ['placement','Placement'],['system','System']],''),
+    field('Record ID','object',{ maxlength:36 }),field('From date','from',{ type:'date' }),field('To date','to',{ type:'date' }),
+    submitButton('Filter history'));
+  filters.querySelector('select').required=false;
+  let applied = {};
+  let sequence = 0;
+
+  async function load(cursor) {
+    const request = ++sequence;
+    const params = new URLSearchParams({ ...applied,...(cursor && { cursor }) });
+    if (!cursor) results.replaceChildren(historyTable(['When','Person','Office','Action','Record','Details'],[
+      element('tr',{},element('td',{ colspan:6 },'Loading history…'))
+    ]));
+    results.setAttribute('aria-busy','true');
+    try {
+      const page = await api('/admin/audit?'+params);
+      if (request!==sequence) return;
+      const rows = page.items.map(row => element('tr',{},
+        element('td',{},date(row.occurred_at)),
+        element('td',{},row.actor,element('small',{},row.actor_id)),
+        element('td',{},row.office.replaceAll('_',' ')),
+        element('td',{},row.action.replaceAll(/[._]/g,' ')),
+        element('td',{},row.object_type.replaceAll('_',' '),row.object_id && element('small',{},row.object_id)),
+        element('td',{},row.changes.redacted ? 'Redacted' : '—',row.purpose && element('small',{},row.purpose))));
+      if (!cursor) results.replaceChildren(rows.length ? historyTable(['When','Person','Office','Action','Record','Details'],rows)
+        : empty('No history matches these filters.'));
+      else {
+        results.querySelector('tbody')?.append(...rows);
+        results.querySelector('button')?.remove();
+      }
+      if (page.next_cursor) results.append(action('Load more history',() => load(page.next_cursor)));
+    } catch (error) {
+      if (request===sequence) results.replaceChildren(empty(error.message),action('Retry history',() => load()));
+    } finally {
+      if (request===sequence) results.removeAttribute('aria-busy');
+    }
+  }
+
+  submitForm(filters,async data => {
+    applied = nonempty(data);
+    await load();
+  });
+  filters.append(action('Clear history filters',async () => {
+    filters.reset();
+    applied = {};
+    await load();
+  }));
+  const exportForm = element('form',{ class:'compact-form' },
+    select('Export purpose','purpose',[['Management review','Management review'],['Compliance review','Compliance review']]),
+    submitButton('Download history CSV'));
+  submitForm(exportForm,async ({ purpose }) => {
+    const blob = await api('/admin/audit/export',{ method:'POST',data:{ ...applied,purpose } });
+    const url = URL.createObjectURL(blob);
+    element('a',{ href:url,download:'audit-history.csv' }).click();
+    setTimeout(() => URL.revokeObjectURL(url),1500);
+    notice('History CSV downloaded.');
+  });
+  const page = panel('Audit history',filters,exportForm,results);
+  void load();
+  return page;
 }
 
 const admissionsScreens = admissionsUI({
   api, element, notice, field, select, submitForm, submitButton, panel, empty, action, state, entry, appendPages,
-  has, navigate, currentUser: () => app.user, prepareChallenge, showWorkspace
+  has, navigate, currentUser: () => app.user, prepareChallenge, showWorkspace, loadApprovals
 });
+
+const adminTabs = ['users','masters','fees','rules','audit'];
+function adminLayout(tab,content) {
+  const nav = element('nav',{ class:'section-tabs','aria-label':'Administration tabs' },adminTabs.map(name => {
+    const link = element('a',{ href:'#'+name,'aria-current':name===tab ? 'page' : null },labels[name]);
+    link.addEventListener('click',event => {
+      event.preventDefault();
+      history.replaceState(null,'','#'+name);
+      void navigate(name,null,true);
+    });
+    return link;
+  }));
+  return element('div',{ class:'stack' },nav,content);
+}
 
 function possibleTabs() {
   return [
-    has('applications.own.read') && 'my-applications',
+    has('overview.read') && 'overview',has('applications.own.read') && 'my-applications',
     has('enquiries.manage') && 'enquiries', has('admissions.read') && 'applications',
     has('reports.admissions.aggregate') && 'reports', has('retention.read') && 'retention',
-    has('masters.manage') && 'masters', (has('rules.propose') || has('rules.approve')) && 'rules',
+    has('users.manage') && 'administration', has('rules.approve') && !has('users.manage') && 'rules',has('rules.approve') && !has('users.manage') && 'fees',
     has('admissions.read') && 'admissions', has('accounts.read') && 'accounts',
     (has('admissions.approve') || has('accounts.approve')) && 'approvals',
     (has('system.jobs') || has('admissions.jobs') || has('accounts.jobs')) && 'jobs',
-    has('users.manage') && 'users', has('audit.read') && 'audit'
+    has('admissions.history') && !has('users.manage') && 'audit'
   ].filter(Boolean);
 }
 
@@ -485,19 +577,22 @@ async function navigate(tab, record = null, focus = false) {
   app.tab = tab;
   app.record = record;
   notice('');
-  $('#page-title').textContent = labels[tab];
+  const isAdmin = has('users.manage') && (adminTabs.includes(tab) || tab==='administration');
+  const activeTab = tab==='administration' ? 'users' : tab;
+  $('#page-title').textContent = isAdmin ? 'Administration' : tab==='my-applications' ? applicantText(labels[tab]) : labels[tab];
   for (const link of $('#navigation').children) {
-    if (link.hash === '#' + tab) link.setAttribute('aria-current','page');
+    if (link.hash === '#' + (isAdmin ? 'administration' : tab)) link.setAttribute('aria-current','page');
     else link.removeAttribute('aria-current');
   }
   view.setAttribute('aria-busy','true');
-  view.replaceChildren(empty('Loading…'));
+  view.replaceChildren(empty(tab==='my-applications' && applicantLanguage()==='hi' ? 'लोड हो रहा है…' : 'Loading…'));
   try {
     const loaders = { approvals:loadApprovals,jobs:loadJobs,users:loadUsers,audit:loadAudit,...admissionsScreens };
-    const content = tab === 'overview' ? panel('Your access', empty('Your current roles have no office work in this workspace.'))
-      : ['admissions','accounts'].includes(tab) ? await (record ? loadRecord(tab, record) : loadOffice(tab)) : await loaders[tab](record);
+    const content = tab==='overview' && !has('overview.read')
+      ? panel('Your access',empty('Your current roles have no office work in this workspace.'))
+      : ['admissions','accounts'].includes(tab) ? await (record ? loadRecord(tab,record) : loadOffice(tab)) : await loaders[activeTab](record);
     if (sequence !== app.sequence || !app.user) return;
-    view.replaceChildren(content);
+    view.replaceChildren(isAdmin ? adminLayout(activeTab,content) : content);
     if (focus) $('#page-title').focus();
   } catch (error) {
     if (sequence !== app.sequence || !app.user) return;
@@ -532,12 +627,16 @@ async function showWorkspace(user) {
   $('#workspace').hidden = false;
   $('#signin').hidden = true;
   $('#public-admissions').replaceChildren();
-  $('#section-label').textContent = user.roles.includes('applicant') ? 'Applicant workspace' : 'Staff workspace';
+  const applicant = user.roles.includes('applicant');
+  const t = applicant ? applicantText : value=>value;
+  $('#workspace').lang = applicant ? applicantLanguage() : 'en';
+  $('#rail').lang = $('#workspace').lang;
+  $('#section-label').textContent = t(applicant ? 'Applicant workspace' : 'Staff workspace');
   $('#organization').textContent = user.organization.name;
   const current = possibleTabs();
   if (!current.length) current.push('overview');
   $('#navigation').replaceChildren(...current.map(tab => {
-    const link = element('a', { href: '#' + tab }, labels[tab]);
+    const link = element('a', { href: '#' + tab }, t(labels[tab]));
     link.addEventListener('click', event => {
       event.preventDefault();
       history.replaceState(null, '', '#' + tab);
@@ -547,14 +646,15 @@ async function showWorkspace(user) {
   }));
   $('#identity').replaceChildren(element('div', {}, element('strong', {}, user.name),
     element('div', { class: 'small' }, user.roles.map(role => roleNames[role] ?? role).join(', '))),
-  action('Sign out', async () => {
+  action(t('Sign out'), async () => {
     await api('/auth/logout', { method: 'POST', data: {} });
     history.replaceState(null, '', '/');
     showSignIn('Signed out.');
     $('#signin-form [name=organization]').focus();
   }));
   const hash = location.hash.slice(1);
-  await navigate(current.includes(hash) ? hash : user.permissions.includes('users.manage') ? 'users' : current[0], null, true);
+  const allowedHash = current.includes(hash) || (has('users.manage') && adminTabs.includes(hash));
+  await navigate(allowedHash ? hash : current[0],null,true);
 }
 
 submitForm($('#signin-form'), async (data, form) => {

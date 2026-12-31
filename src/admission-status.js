@@ -18,7 +18,7 @@ export async function closeWaitingSpot(db, id) {
 
 export async function invalidateRecommendation(db, ctx, app) {
   if (!app.recommended_by) return;
-  await db.query(`UPDATE applications SET status='in_review',recommended_by=NULL,eligibility_result=NULL,
+  await db.query(`UPDATE applications SET status='in_review',recommended_by=NULL,offer_approver_id=NULL,eligibility_result=NULL,
     updated_at=clock_timestamp(),updated_by=$2,version=version+1 WHERE id=$1`, [app.id,ctx.actorId]);
   await closeWaitingSpot(db,app.id);
   await audit(db,ctx,'application.recommendation_invalidated','application',app.id);

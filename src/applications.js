@@ -2,13 +2,13 @@ import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import { audit } from './audit.js';
 import { decisionView } from './admission-decisions.js';
-import { applicationStatuses, closeWaitingSpot, documentReviewStates, expiryFor } from './admission-status.js';
+import { closeWaitingSpot, documentReviewStates, expiryFor } from './admission-status.js';
 import { ageOn, draftFields, mobile, mobileKey, nameKey, protect, reveal } from './admissions-fields.js';
 import { effectiveProgrammeRules, findIntake, openIntake } from './campus-masters.js';
 import { one } from './db.js';
-import { checkVersion, forbidden, missing, page, paginate, parse, Problem, reason, uuid, wantedVersion } from './errors.js';
+import { checkVersion, forbidden, missing, parse, Problem, reason, uuid, wantedVersion } from './errors.js';
 import { idempotent } from './idempotency.js';
-import { allows, capabilities, requirePermission, requirePermissionScopes, requireResourcePermission, scopeSQL } from './permissions.js';
+import { allows, requirePermission, requireResourcePermission } from './permissions.js';
 
 const type = 'application';
 const duplicate = () => new Problem(409, 'POSSIBLE_DUPLICATE', 'An application already matches this intake, mobile and birth date.');
@@ -135,27 +135,6 @@ function stateMessage(app, docs, decision, own) {
 }
 
 export function applicationRoutes(router, secure, settings, documentView) {
-  router.get('/applications', secure(async (db, ctx, req) => {
-    const filters = parse(page.extend({ own: z.literal('true').optional(), campus_id: uuid.optional(), programme_id: uuid.optional(),
-      status: z.enum(applicationStatuses).optional(), owner: z.union([uuid,z.literal('me')]).optional(),
-      waiting_days_gt: z.string().regex(/^\d{1,4}$/).transform(Number).optional(),
-      q: z.string().trim().min(2).max(120).optional() }), req.query);
-    const { limit = 25, own, cursor, campus_id, programme_id, status, owner, waiting_days_gt, q } = filters;
-    const scopes = own ? null : requirePermissionScopes(ctx, 'admissions.read', type);
-    if (own && (!ctx.verifiedMobileUserId || !capabilities(ctx).includes('applications.own.read'))) throw missing(type);
-    const rows = (await db.query(`SELECT a.*,c.name AS campus,p.name AS programme,i.name AS intake FROM applications a
-      JOIN campuses c ON c.id=a.campus_id JOIN programmes p ON p.id=a.programme_id JOIN intakes i ON i.id=a.intake_id
-      WHERE (${own ? 'a.owner_id=$1::uuid AND a.merged_into IS NULL AND a.anonymized_at IS NULL' : scopeSQL('a',1)})
-        AND ($2::uuid IS NULL OR a.id>$2) AND ($3::uuid IS NULL OR a.campus_id=$3)
-        AND ($4::uuid IS NULL OR a.programme_id=$4) AND ($5::text IS NULL OR a.status=$5)
-        AND ($6::uuid IS NULL OR a.assigned_to=$6) AND ($7::int IS NULL OR a.updated_at<clock_timestamp()-$7*interval '1 day')
-        AND ($8::text IS NULL OR position(lower($8) IN lower(a.application_no))>0 OR position(lower($8) IN lower(a.full_name))>0)
-      ORDER BY a.id LIMIT $9`, [own ? ctx.actorId : scopes,cursor ?? null,campus_id ?? null,programme_id ?? null,
-      status ?? null,owner === 'me' ? ctx.actorId : owner ?? null,waiting_days_gt ?? null,q ?? null,limit+1])).rows;
-    await audit(db, ctx, 'application.list_read', type, null, { changes: { count: Math.min(rows.length,limit) } });
-    return paginate(rows.map(summary),limit);
-  }));
-
   router.post('/applications', secure(async (db, ctx, req) => {
     const body = parse(z.strictObject({ ...draftFields, intake_id: uuid, programme_id: uuid.optional(), mobile: mobile.optional() }), req.body);
     const intake = await findIntake(db, body.intake_id, true);
@@ -235,6 +214,7 @@ export function applicationRoutes(router, secure, settings, documentView) {
       throw new Problem(409,'INVALID_STATE','Only a submitted application can receive a final rejection.');
     }
     if (row.recommended_by === ctx.actorId) throw forbidden(type,row.id,'SELF_APPROVAL');
+    if (row.offer_approver_id && row.offer_approver_id!==ctx.actorId) throw forbidden(type,row.id,'NAMED_APPROVER_REQUIRED');
     if (await expiryFor(db,row.id)) throw new Problem(409,'DEADLINE_PASSED','The document deadline has passed.');
     if (await one(db, "SELECT id FROM private_files WHERE application_id=$1 AND status='pending' LIMIT 1", [row.id])) {
       throw new Problem(409,'UPLOAD_PENDING','Wait for the pending file checks before finalizing the decision.');

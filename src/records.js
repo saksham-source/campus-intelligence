@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
+import { decideAdmissionApproval } from './admission-decisions.js';
 import { audit, auditHistoryColumns } from './audit.js';
 import { getActiveGrants } from './auth.js';
 import { one } from './db.js';
@@ -271,7 +272,12 @@ export function recordRoutes(router, secure, settings) {
       FROM approvals a JOIN office_records r ON (a.organization_id,a.record_id)=(r.organization_id,r.id)
       WHERE a.approver_id=$1 AND a.status='pending' AND ($2::uuid IS NULL OR a.id>$2)
         AND ((r.office='admissions' AND ${scopeSQL('r', 3)}) OR (r.office='accounts' AND ${scopeSQL('r', 4)}))
-      ORDER BY a.id LIMIT $5`, [ctx.actorId, cursor ?? null, admissions, accounts, limit + 1])).rows;
+      UNION ALL
+      SELECT a.id,a.id,'admission_offer','pending',a.version,a.stage_entered_at,NULL,NULL,
+        coalesce(a.full_name,a.application_no),'admissions',a.campus_id,a.department_id
+      FROM applications a WHERE a.offer_approver_id=$1 AND a.status IN ('eligible','not_eligible')
+        AND a.anonymized_at IS NULL AND ($2::uuid IS NULL OR a.id>$2) AND ${scopeSQL('a',3)}
+      ORDER BY id LIMIT $5`, [ctx.actorId, cursor ?? null, admissions, accounts, limit + 1])).rows;
     await audit(db, ctx, 'approval.inbox_read', 'approval', null, { changes: { count: Math.min(limit, rows.length) } });
     return paginate(rows, limit);
   }));
@@ -301,6 +307,8 @@ export function recordRoutes(router, secure, settings) {
 
   router.post('/approvals/:id/decision', secure(async (db, ctx, req) => {
     const id = parse(uuid, req.params.id);
+    const admission = await decideAdmissionApproval(db,ctx,req,settings,id);
+    if (admission) return admission;
     const body = parse(decisionSchema, req.body);
     const reference = await one(db, 'SELECT record_id,requester_id FROM approvals WHERE id=$1', [id]);
     if (!reference) throw missing('approval', id);

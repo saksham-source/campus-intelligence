@@ -119,7 +119,12 @@ export async function decisionView(db, ctx, settings, app, intake, own, docs) {
     offer,waiting_list:waiting,enrollment,documents_due_on:intake.documents_due_on,submission_due_on:intake.closes_on,
     deadline_passed:withdrawable.includes(app.status) && Boolean(await expiryFor(db,app.id)) };
   if (!staff) return result;
-
+  if (active && allows(ctx,'offers.recommend',app)) {
+    result.registrars = await availableApprovers(db,app,ctx.actorId);
+  }
+  if (app.offer_approver_id) {
+    result.offer_approval = { id:app.id,can_decide:ctx.actorId===app.offer_approver_id };
+  }
   if (active || app.status === 'expired' || offer) {
     result.sections = (await db.query(`SELECT s.id,s.name,s.capacity,${sectionCounts},
       CASE WHEN candidate.id IS NOT NULL THEN to_jsonb(candidate) END AS next_candidate
@@ -142,10 +147,92 @@ export async function decisionView(db, ctx, settings, app, intake, own, docs) {
   return result;
 }
 
+async function availableApprovers(db,row,actorId) {
+  return (await db.query(`SELECT u.id,u.name,min(u.created_at) AS created_at FROM users u
+    JOIN role_grants g ON g.user_id=u.id WHERE g.role='registrar' AND u.status='active' AND u.id<>$1
+    AND (g.campus_id IS NULL OR g.campus_id=$2) AND (g.department_id IS NULL OR g.department_id=$3)
+    AND (g.ends_at IS NULL OR g.ends_at>statement_timestamp())
+    GROUP BY u.id,u.name ORDER BY created_at,u.id LIMIT 100`,[actorId,row.campus_id,row.department_id])).rows;
+}
+
+export async function decideAdmissionApproval(db,ctx,req,settings,id) {
+  const row = await one(db,'SELECT * FROM applications WHERE id=$1 AND offer_approver_id IS NOT NULL FOR UPDATE',[id]);
+  if (!row) return null;
+  if (row.anonymized_at) throw missing('approval',id);
+  requireResourcePermission(ctx,'applications.review',{ type:'approval',id,scope:row });
+  independentRegistrar(ctx,row);
+  if (req.body?.decision==='approve') {
+    const { decision,...body } = req.body;
+    return makeAdmissionOffer(db,ctx,row,req,settings,body);
+  }
+  const { reason:why } = parse(z.strictObject({ decision:z.literal('reject'),reason }),req.body);
+  checkVersion(wantedVersion(req),row);
+  if (!['eligible','not_eligible'].includes(row.status)) throw invalid('This recommendation has already been decided.');
+  if (await one(db,"SELECT id FROM private_files WHERE application_id=$1 AND status='pending' LIMIT 1",[id])) {
+    throw new Problem(409,'UPLOAD_PENDING','Wait for pending file checks before finalizing the decision.');
+  }
+  const updated = await one(db,`UPDATE applications SET status='rejected',rejected_at=clock_timestamp(),
+    rejection_reason=$2,version=version+1,updated_at=clock_timestamp(),updated_by=$3 WHERE id=$1
+    RETURNING id,application_no,status,version`,[id,why,ctx.actorId]);
+  await closeWaitingSpot(db,id);
+  await audit(db,ctx,'application.final_rejection',application,id,{ changes:{ approval_id:id,reason:'[masked]' } });
+  return { application:updated };
+}
+
 function independentRegistrar(ctx, row) {
   if (row.recommended_by === ctx.actorId) throw forbidden(application,row.id,'SELF_APPROVAL');
+  if (row.offer_approver_id && row.offer_approver_id!==ctx.actorId) {
+    throw forbidden(application,row.id,'NAMED_APPROVER_REQUIRED');
+  }
   requireResourcePermission(ctx,'offers.decide',{ type:application,id:row.id,
     scope:{ ...row,requester_id:row.recommended_by,approver_id:ctx.actorId } });
+}
+
+async function makeAdmissionOffer(db,ctx,row,req,settings,body) {
+  const data = parse(terms,body);
+  const previous = await offerFor(db,row.id);
+  if (previous) {
+    independentRegistrar(ctx,row);
+    if (previous.section_id !== data.section_id || previous.reply_by.toISOString() !== data.reply_by
+      || previous.fee_plan.fee_structure_id !== data.fee_structure_id || previous.reason !== data.reason
+      || (previous.fee_plan.terms.scholarship?.code ?? null) !== (data.scholarship_code ?? null)) {
+      throw new Problem(409,'OFFER_EXISTS','This application already has an offer with different terms.');
+    }
+    return { id:row.id,status:row.status,version:row.version,offer:previous };
+  }
+  if (!documentReviewStates.includes(row.status)) throw invalid('Only eligible applications can receive offers.');
+  const docs = await checklistFor(db,row.id);
+  documentGate(docs);
+  checkVersion(wantedVersion(req),row);
+  if (row.status !== 'eligible') throw invalid('An eligible recommendation is required before the registrar can make an offer.');
+  independentRegistrar(ctx,row);
+  const intake = await findIntake(db,row.intake_id);
+  if (evaluate(row,intake,docs).status !== 'eligible') throw invalid('The current verified results need a fresh recommendation.');
+  const rules = await effectiveProgrammeRules(db,row.programme_id,intake.today,settings.production);
+  if (rules.fee.id !== data.fee_structure_id) {
+    throw new Problem(422,'FEE_STRUCTURE_NOT_APPROVED','Select the current approved fee structure for this programme.');
+  }
+  const section = await lockSection(db,row,data.section_id);
+  const clock = await one(db,`SELECT $1::timestamptz>clock_timestamp() AS future,
+    ($1::timestamptz AT TIME ZONE timezone)::date::text AS reply_date FROM organizations`,[data.reply_by]);
+  if (!clock.future) throw new Problem(422,'INVALID_REPLY_DEADLINE','Choose a future reply deadline.');
+  const { id:structureId,...fee } = rules.fee;
+  const quote = quoteFeePlan(fee,data.scholarship_code,clock.reply_date);
+  if (section.free_seats === 0) throw new Problem(409,'NO_SEAT','This section has no free seats. You can add the application to the waiting list.',
+    { fields:{ section_id:section.id } });
+  const keys = [ctx.organizationId,row.intake_id,row.id,section.id,data.reply_by];
+  const newOffer = await one(db,`INSERT INTO admission_offers (organization_id,intake_id,application_id,section_id,reply_by,reason,decided_by,decided_at)
+    SELECT $1,$2,$3,$4,$5,$6,$7,statement_timestamp() WHERE $5::timestamptz>statement_timestamp() RETURNING id`,[...keys,data.reason,ctx.actorId]);
+  if (!newOffer) throw new Problem(422,'INVALID_REPLY_DEADLINE','Choose a future reply deadline.');
+  await db.query(`INSERT INTO seat_holds (organization_id,intake_id,application_id,section_id,expires_at)
+    VALUES ($1,$2,$3,$4,$5)`,keys);
+  const plan = await ensureFeePlan(db,ctx,row.id,structureId,quote);
+  await closeWaitingSpot(db,row.id);
+  const updated = await updateStatus(db,ctx,row.id,'offered');
+  await audit(db,ctx,'application.offered',application,row.id,{
+    changes:{ offer_id:newOffer.id,section_id:section.id,reply_by:data.reply_by,fee_plan_id:plan.id,free_seats_before:section.free_seats }
+  });
+  return { http:201,body:{ ...updated,offer:await offerFor(db,row.id) } };
 }
 
 export function admissionDecisionRoutes(router, secure, settings) {
@@ -175,17 +262,21 @@ export function admissionDecisionRoutes(router, secure, settings) {
 
   router.post('/applications/:id/recommend', secure(async (db,ctx,req) => {
     const row = await applicationFor(db,ctx,req,'offers.recommend');
-    parse(z.strictObject({}),req.body);
+    const { approver_id } = parse(z.strictObject({ approver_id:uuid.optional() }),req.body);
     if (!documentReviewStates.includes(row.status)) throw invalid('Recommendation is available during document review.');
     const docs = await checklistFor(db,row.id);
     documentGate(docs);
     checkVersion(wantedVersion(req),row);
-    if (row.status !== 'in_review') throw invalid('Start document review or refresh the existing recommendation.');
+    if (!['in_review','eligible','not_eligible'].includes(row.status)) throw invalid('Start document review first.');
+    if (approver_id===ctx.actorId) throw forbidden(application,row.id,'SELF_APPROVAL');
+    const [first,...other] = await availableApprovers(db,row,ctx.actorId);
+    const approver = approver_id ? [first,...other].find(person => person?.id===approver_id) : first;
+    if (!approver) throw new Problem(422,'APPROVER_NOT_AVAILABLE','Choose an active registrar for this campus and department.');
     const result = evaluate(row,await findIntake(db,row.intake_id),docs);
     const updated = await one(db,`UPDATE applications SET status=$2,recommended_by=$3,eligibility_result=$4,
-      information_request=NULL,version=version+1,updated_at=clock_timestamp(),updated_by=$3
-      WHERE id=$1 RETURNING id,application_no,status,version`,[row.id,result.status,ctx.actorId,result]);
-    await audit(db,ctx,'application.recommended',application,row.id,{ changes:{ eligibility:result } });
+      offer_approver_id=$5,information_request=NULL,version=version+1,updated_at=clock_timestamp(),updated_by=$3
+      WHERE id=$1 RETURNING id,application_no,status,version`,[row.id,result.status,ctx.actorId,result,approver.id]);
+    await audit(db,ctx,'application.recommended',application,row.id,{ changes:{ eligibility:result,approver_id:approver.id } });
     return { ...updated,eligibility:result };
   }));
 
@@ -195,7 +286,8 @@ export function admissionDecisionRoutes(router, secure, settings) {
     checkVersion(wantedVersion(req),row);
     if (!documentReviewStates.includes(row.status)) throw invalid('Information can be requested before an admission offer.');
     if (await expiryFor(db,row.id)) throw expired();
-    const updated = await one(db,`UPDATE applications SET status='in_review',information_request=$2,recommended_by=NULL,
+    if (row.offer_approver_id) independentRegistrar(ctx,row);
+    const updated = await one(db,`UPDATE applications SET status='in_review',information_request=$2,recommended_by=NULL,offer_approver_id=NULL,
       eligibility_result=NULL,version=version+1,updated_at=clock_timestamp(),updated_by=$3
       WHERE id=$1 RETURNING id,application_no,status,version`,[row.id,body.reason,ctx.actorId]);
     await closeWaitingSpot(db,row.id);
@@ -205,50 +297,7 @@ export function admissionDecisionRoutes(router, secure, settings) {
 
   router.post('/applications/:id/offer', secure(async (db,ctx,req) => {
     const row = await applicationFor(db,ctx,req,'applications.review');
-    const data = parse(terms,req.body);
-    const previous = await offerFor(db,row.id);
-    if (previous) {
-      independentRegistrar(ctx,row);
-      if (previous.section_id !== data.section_id || previous.reply_by.toISOString() !== data.reply_by
-        || previous.fee_plan.fee_structure_id !== data.fee_structure_id || previous.reason !== data.reason
-        || (previous.fee_plan.terms.scholarship?.code ?? null) !== (data.scholarship_code ?? null)) {
-        throw new Problem(409,'OFFER_EXISTS','This application already has an offer with different terms.');
-      }
-      return { id:row.id,status:row.status,version:row.version,offer:previous };
-    }
-    if (!documentReviewStates.includes(row.status)) throw invalid('Only eligible applications can receive offers.');
-    const docs = await checklistFor(db,row.id);
-    documentGate(docs);
-    checkVersion(wantedVersion(req),row);
-    if (row.status !== 'eligible') throw invalid('An eligible recommendation is required before the registrar can make an offer.');
-    independentRegistrar(ctx,row);
-    const intake = await findIntake(db,row.intake_id);
-    if (evaluate(row,intake,docs).status !== 'eligible') throw invalid('The current verified results need a fresh recommendation.');
-    const rules = await effectiveProgrammeRules(db,row.programme_id,intake.today,settings.production);
-    if (rules.fee.id !== data.fee_structure_id) {
-      throw new Problem(422,'FEE_STRUCTURE_NOT_APPROVED','Select the current approved fee structure for this programme.');
-    }
-    const section = await lockSection(db,row,data.section_id);
-    const clock = await one(db,`SELECT $1::timestamptz>clock_timestamp() AS future,
-      ($1::timestamptz AT TIME ZONE timezone)::date::text AS reply_date FROM organizations`,[data.reply_by]);
-    if (!clock.future) throw new Problem(422,'INVALID_REPLY_DEADLINE','Choose a future reply deadline.');
-    const { id:structureId,...fee } = rules.fee;
-    const quote = quoteFeePlan(fee,data.scholarship_code,clock.reply_date);
-    if (section.free_seats === 0) throw new Problem(409,'NO_SEAT','This section has no free seats. You can add the application to the waiting list.',
-      { fields:{ section_id:section.id } });
-    const keys = [ctx.organizationId,row.intake_id,row.id,section.id,data.reply_by];
-    const newOffer = await one(db,`INSERT INTO admission_offers (organization_id,intake_id,application_id,section_id,reply_by,reason,decided_by,decided_at)
-      SELECT $1,$2,$3,$4,$5,$6,$7,statement_timestamp() WHERE $5::timestamptz>statement_timestamp() RETURNING id`,[...keys,data.reason,ctx.actorId]);
-    if (!newOffer) throw new Problem(422,'INVALID_REPLY_DEADLINE','Choose a future reply deadline.');
-    await db.query(`INSERT INTO seat_holds (organization_id,intake_id,application_id,section_id,expires_at)
-      VALUES ($1,$2,$3,$4,$5)`,keys);
-    const plan = await ensureFeePlan(db,ctx,row.id,structureId,quote);
-    await closeWaitingSpot(db,row.id);
-    const updated = await updateStatus(db,ctx,row.id,'offered');
-    await audit(db,ctx,'application.offered',application,row.id,{
-      changes:{ offer_id:newOffer.id,section_id:section.id,reply_by:data.reply_by,fee_plan_id:plan.id,free_seats_before:section.free_seats }
-    });
-    return { http:201,body:{ ...updated,offer:await offerFor(db,row.id) } };
+    return makeAdmissionOffer(db,ctx,row,req,settings,req.body);
   }));
 
   router.post('/applications/:id/waitlist', secure(async (db,ctx,req) => {

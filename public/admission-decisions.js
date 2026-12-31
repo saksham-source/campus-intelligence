@@ -7,9 +7,13 @@ const reasonAttrs = { required:'',minlength:5,maxlength:500 };
 
 export function admissionDecisionUI(ui) {
   const { element:el,api,has,action,notice,submitForm,submitButton,field,select,panel,table,state,details,
-    checkbox,textArea,empty,when,refresh,applicantText=value=>value,voiceInput=()=>null } = ui;
+    checkbox,textArea,empty,when,refresh,navigate,applicantText=value=>value,voiceInput=()=>null } = ui;
 
   function post(app, verb, data) {
+    if (app.offer_approval && ['offer','reject'].includes(verb)) {
+      return api('/approvals/'+app.offer_approval.id+'/decision',{ method:'POST',version:app.version,
+        data:{ ...data,decision:verb==='offer' ? 'approve' : 'reject' } });
+    }
     return api('/applications/'+app.id+'/'+verb,{ method:'POST',version:app.version,data });
   }
 
@@ -52,7 +56,7 @@ export function admissionDecisionUI(ui) {
     });
     const form = el('form',{},sectionField,deadline,
       empty('Enter the reply deadline in '+Intl.DateTimeFormat().resolvedOptions().timeZone+' time.'),
-      award,textArea('Offer reason visible to the applicant','reason',reasonAttrs),submitButton('Make offer'));
+      award,textArea('Offer reason visible to the applicant','reason',reasonAttrs),submitButton('Approve offer'));
     sectionField.addEventListener('change',() => {
       waitSpot.replaceChildren();
       fullSection = null;
@@ -81,7 +85,16 @@ export function admissionDecisionUI(ui) {
     const active = reviewStates.includes(app.status);
     if (!active && !sections.length) return null;
     const canRecommend = has('offers.recommend') && !app.deadline_passed;
-    const registrar = has('applications.review') && !app.deadline_passed && active;
+    const registrar = has('applications.review') && !app.deadline_passed && active
+      && (!app.offer_approval || app.offer_approval.can_decide);
+    const choices = (app.registrars ?? []).map(person => [person.id,person.name]);
+    const recommendation = el('form',{},select('Deciding registrar','approver_id',[['','Choose a registrar'],...choices]),
+      submitButton(app.recommended ? 'Reassign recommendation' : 'Save eligibility recommendation'));
+    submitForm(recommendation,async data => {
+      await post(app,'recommend',data);
+      await navigate('applications',{ stage:'review',q:app.application_no },true);
+      notice('Recommendation recorded. The registrar can now decide.');
+    });
     const checks = app.eligibility?.checks ?? [];
     const decisionReason = verb => reasonForm('Reason visible to the applicant',
       verb === 'reject' ? 'Record final rejection' : 'Send information request',async data => {
@@ -103,11 +116,8 @@ export function admissionDecisionUI(ui) {
         await post(app,'start-review',{});
         await refresh(tab,app.id);
       }) : null,
-      canRecommend && app.status === 'in_review' && checks.length ? action('Save eligibility recommendation',async () => {
-        await post(app,'recommend',{});
-        await refresh(tab,app.id);
-        notice('Recommendation recorded. The registrar can now decide.');
-      },'primary') : null,
+      canRecommend && app.status!=='submitted' && checks.length
+        ? choices.length ? recommendation : empty('An active registrar is needed before you can recommend this application.') : null,
       registrar && app.status === 'eligible' && !app.blocking_documents.length && has('offers.decide') ? registrarOffer(app,tab) : null,
       registrar ? details('Request more information',decisionReason('request-information')) : null,
       registrar && has('applications.reject') ? details('Record a final rejection',decisionReason('reject')) : null);

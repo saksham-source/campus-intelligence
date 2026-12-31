@@ -85,3 +85,11 @@ Guardian contact details are restricted to admissions, accounts and the registra
 - [ ] Exercise the Hindi and voice-assisted public form, wait estimates and drop-off reporting. Prepare the admissions-season fixture for T-22 in Phase 4.
 - [ ] Join two duplicate enquiries before conversion, verify both histories and the follow-up date, and confirm that retries open one linked application. Simulate a storage failure and verify the reupload path, audit history and replacement review. Verify finance roles have no access to disciplinary or medical fields in screens, API responses or exports.
 - [ ] With the demo clock, check rejected records just before and at the 12-month deadline. Verify that the retention workflow can remove eligible synthetic files and identifying data while preserving required ledger and audit records. Force an adapter failure and verify a durable job or error record, the configured retry limit and an alert to its assigned owner.
+
+### Document provider configuration
+
+Enable `DOCUMENT_PROVIDER_FIXTURES=true` to exercise the synthetic reader and issuer checks in a local environment. The reader covers valid output, invalid fields and outage. The issuer covers match, mismatch, inconclusive and outage. Staff can complete document review manually in every case.
+
+The hosted reader accepts one checked JPEG or PNG page of up to 4 MiB. Staff can open PDFs for manual review. The institution's HTTPS reader returns `output` plus integer `input_tokens`, `output_tokens` and `cost_paise`. Each output fact contains a typed `value`, `page: 1` and a normalized bounding box `[left, top, right, bottom]`. The application records validation, cost and the officer's confirmation separately. The daily budget reserves the configured maximum cost before each attempt, including retries.
+
+The official-source endpoint receives the certificate kind, issuer reference and the staff-entered facts to compare. It returns `match`, `mismatch` or `inconclusive` with an opaque `evidence_ref`. The institution records written approval, lawful access and agreed data handling before configuring the matching organization ID, approval reference and provider credentials in the secret store. A staff review of the result is recorded separately from the document decision.

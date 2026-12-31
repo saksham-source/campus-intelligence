@@ -131,7 +131,7 @@ before(async () => {
   });
 
   server = createApp({
-    pool, settings: { ...settings, DEMO_MOBILE_CODES: true }, storage: memoryStorage, report: error => telemetry.push(error),
+    pool, settings: { ...settings, DEMO_MOBILE_CODES:true,DOCUMENT_PROVIDER_FIXTURES:true }, storage: memoryStorage, report: error => telemetry.push(error),
     register(router, secure) {
       router.post('/test-ai', secure(async (db, ctx) => {
         const scope = await one(db, `SELECT organization_id,campus_id,id AS department_id
@@ -1041,4 +1041,105 @@ test('expiry distinguishes incomplete applications, staff verification, unanswer
   });
   assert.equal(late.status,'finance_review');
   assert.ok(expect(await api(finance,'/admission-finance-reviews'),200).items.some(row=>row.id===seeded.unpaid && row.flags[0].reason==='late_payment'));
+});
+
+test('staff guidance keeps suggested facts separate until officer verification and records official-source reviews',async () => {
+  await inTenant(malwa,db=>db.query('DELETE FROM request_limits'));
+  const reviewer = await staff('admissions');
+  const outsideCampus = await staff('admissions-east');
+  const registrar = await staff('registrar');
+  const alternate = await inTenant(malwa,db=>one(db,"SELECT id FROM users WHERE email='registrar-alt@malwa.example'"));
+  await inTenant(malwa,db=>db.query("UPDATE role_grants SET campus_id=NULL,department_id=NULL WHERE user_id=$1",[alternate.id]));
+  const anotherRegistrar = await staff('registrar-alt');
+  const admin = await staff('admin');
+  const department = await staff('department');
+  const created = await inTenant(malwa,db=>one(db,`INSERT INTO applications
+    (organization_id,campus_id,department_id,programme_id,intake_id,full_name,checklist,birth_date,status,rule_snapshot,created_by,updated_by)
+    SELECT i.organization_id,i.campus_id,i.department_id,i.programme_id,i.id,'Riya Verma',ARRAY['mark_sheet'],
+      '2005-06-01','in_review',jsonb_build_object('eligibility',r.terms || jsonb_build_object('id',r.id)),$2,$2
+    FROM intakes i JOIN rule_versions r ON r.programme_id=i.programme_id AND r.kind='eligibility'
+      AND r.approved_at IS NOT NULL WHERE i.id=$1 ORDER BY r.effective_on DESC LIMIT 1 RETURNING id,version`,[mainIntake.id,reviewer.id]));
+  const path = appPath(created.id);
+  const uploaded = expect(await api(reviewer,path+'/documents/mark_sheet',{ method:'POST',bytes:certificateBytes,
+    type:'application/pdf',key:randomUUID() }),202).document;
+  await worker({ batch:50 });
+  const read = (actor,fixture) => api(actor,'/ai/read-document',{ method:'POST',body:{ document_id:uploaded.id,...(fixture && { fixture }) } });
+  expect(await read(outsideCampus,'valid'),404);
+  expect(await read(admin,'valid'),403);
+  assert.equal(expect(await read(reviewer),200).reason,'provider_unavailable');
+  assert.equal(expect(await read(reviewer,'invalid'),200).reason,'invalid');
+  assert.equal(expect(await read(reviewer,'unavailable'),200).reason,'unavailable');
+  const outcome = expect(await read(reviewer,'valid'),200);
+  assert.equal(outcome.suggestions.result.value,68);
+  assert.equal(outcome.suggestions.result.page,1);
+  const afterSuggestions = await refreshDraft(reviewer,created.id);
+  assert.equal(afterSuggestions.status,'in_review');
+  assert.equal(afterSuggestions.eligibility,null);
+  assert.equal(afterSuggestions.documents[0].status,'uploaded');
+
+  const official = docPath(uploaded.id)+'/official-checks';
+  for (const [fixture,wanted] of [['success','match'],['mismatch','mismatch'],['outage','unavailable'],['inconclusive','inconclusive']]) {
+    const check = expect(await api(reviewer,official,{ method:'POST',body:{ fixture } }),200);
+    assert.equal(check.outcome,wanted);
+    assert.equal(check.demo,true);
+    assert.equal(check.approval_ref,'synthetic-fixtures');
+    if (wanted!=='match') expect(await api(reviewer,official+'/'+check.id+'/review',{
+      method:'POST',body:{ outcome:'acknowledged' } }),422,'MANUAL_REVIEW_REQUIRED');
+    expect(await api(reviewer,official+'/'+check.id+'/review',{
+      method:'POST',body:{ outcome:wanted==='match' ? 'acknowledged' : 'manual_review' } }),200);
+  }
+  assert.equal(expect(await api(reviewer,official),200).items.length,4);
+  expect(await api(admin,official),403);
+
+  const verify = { decision:'verified',fields:{ certificate_name:'Riya Verma',result:76,passed:true,issue_date:'2025-06-01' } };
+  expect(await api(reviewer,docPath(uploaded.id)+'/decision',{ method:'POST',version:uploaded.version,
+    body:{ ...verify,suggestion_call_id:randomUUID() } }),422,'SUGGESTION_NOT_AVAILABLE');
+  expect(await api(reviewer,docPath(uploaded.id)+'/decision',{ method:'POST',version:uploaded.version,
+    body:{ ...verify,suggestion_call_id:outcome.call_id } }),200);
+  const updated = await refreshDraft(reviewer,created.id);
+  assert.equal(updated.documents[0].verified_fields.result,76);
+  assert.equal(updated.eligibility.status,'eligible');
+
+  expect(await api(reviewer,path+'/assignment',{ method:'PATCH',version:updated.version,body:{ owner_id:outsideCampus.id } }),
+    422,'OWNER_NOT_AVAILABLE');
+  const assigned = expect(await api(reviewer,path+'/assignment',{ method:'PATCH',version:updated.version,
+    body:{ owner_id:reviewer.id } }),200);
+  const queue = expect(await api(reviewer,'/applications?stage=documents&owner=me&q='+updated.application_no),200);
+  assert.ok(queue.items.some(row=>row.id===created.id && row.stage_entered_at && row.next_action));
+  expect(await api(reviewer,'/applications?unknown=demo'),400,'UNKNOWN_FILTER');
+  expect(await api(reviewer,'/exports/applications',{ method:'POST',body:{ purpose:'Compliance review' } }),403);
+  const rec = expect(await api(reviewer,path+'/recommend',{ method:'POST',version:assigned.version,
+    body:{ approver_id:registrar.id } }),200);
+  const inbox = expect(await api(registrar,'/approvals?limit=100'),200);
+  assert.ok(inbox.items.some(row=>row.id===created.id && row.kind==='admission_offer'));
+  expect(await api(anotherRegistrar,'/approvals/'+created.id+'/decision',{ method:'POST',version:rec.version,
+    body:{ decision:'reject',reason:'Synthetic reason should be denied.' } }),403,'NAMED_APPROVER_REQUIRED');
+  const result = await refreshDraft(registrar,created.id);
+  const offer = { decision:'approve',section_id:result.sections[0].id,fee_structure_id:result.fee_structure.id,
+    reply_by:new Date(Date.now()+300000).toISOString() };
+  assert.equal(expect(await api(registrar,'/approvals/'+created.id+'/decision',{ method:'POST',version:rec.version,body:offer }),201).status,'offered');
+  assert.ok(!(expect(await api(registrar,'/approvals?limit=100'),200).items.some(row=>row.id===created.id)));
+  assert.ok(expect(await api(department,'/overview/pipeline'),200).items.every(row=>row.campus==='Main Campus'));
+  assert.deepEqual(expect(await api(department,'/overview/stalled'),200).items,[]);
+  const redacted = expect(await api(admin,'/admin/audit?office=admissions&object='+uploaded.id),200).items;
+  assert.ok(redacted.some(row=>row.action==='ai.document_read' && row.changes.redacted));
+  assert.doesNotMatch(JSON.stringify(redacted),/Riya Verma|synthetic-success|verified_fields/);
+});
+
+test('history export rejects more than 50,000 matching events and honors record and office filters',async () => {
+  const admin = await staff('admin');
+  const object = randomUUID();
+  await inTenant(malwa,db=>db.query(`INSERT INTO audit_events
+    (organization_id,actor_id,action,object_type,object_id,request_id,changes)
+    SELECT $1,$2,'user.export_fixture','user',$3,gen_random_uuid(),'{"private":"TEST-PRIVATE-HISTORY"}'
+      FROM generate_series(1,50001)`,[malwa.id,admin.id,object]));
+  const data = { purpose:'Compliance review',object,office:'administration' };
+  expect(await api(admin,'/admin/audit/export',{ method:'POST',body:data }),422,'EXPORT_LIMIT');
+  const filtered = expect(await api(admin,'/admin/audit/export',{ method:'POST',body:{ ...data,office:'accounts' } }),200);
+  assert.equal(filtered.trim().split('\n').length,1);
+  const page = expect(await api(admin,'/admin/audit?object='+object+'&office=administration&limit=2'),200);
+  assert.equal(page.items.length,2);
+  assert.ok(page.next_cursor);
+  assert.ok(page.items.every(row=>row.changes.redacted));
+  assert.doesNotMatch(JSON.stringify(page),/TEST-PRIVATE-HISTORY/);
 });

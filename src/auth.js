@@ -270,8 +270,10 @@ export function secured({ pool, settings }) {
         if (!allowedAI) throw limited();
       }
       if (prepare) await new Promise((resolve, reject) => prepare(req, res, error => error ? reject(error) : resolve()));
-      const result = await transaction(pool, session.organizationId, async db =>
-        handler(db, await identify(db, session, req.requestId, true), req));
+      const run = task => transaction(pool, session.organizationId, async db =>
+        task(db, await identify(db, session, req.requestId, true)));
+      let result = await run((db,ctx) => handler(db,ctx,req));
+      if (result?.afterCommit) result = await result.afterCommit(run);
       if (result?.clearSession) res.clearCookie(SESSION_COOKIE, cookieSettings);
       if (result?.headers) res.set(result.headers);
       if (result?.http === 204) res.status(204).end();

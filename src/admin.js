@@ -1,8 +1,9 @@
 import { z } from 'zod';
+import { csvDownload } from './admissions-workspace.js';
 import { audit, auditHistoryColumns } from './audit.js';
 import { one } from './db.js';
 import { checkVersion, email, forbidden, label, missing, page, paginate, parse, Problem, uuid, wantedVersion } from './errors.js';
-import { requirePermission, roles } from './permissions.js';
+import { permissionScopes, requirePermission, roles, scopeSQL } from './permissions.js';
 import { digest, token } from './security.js';
 
 const grantSchema = z.strictObject({
@@ -48,6 +49,7 @@ async function readGrantHistory(db, id) {
 }
 
 async function replaceGrants(db, ctx, user, grants) {
+  if (user === ctx.actorId) throw forbidden('user', user, 'SELF_USER_ADMIN');
   await db.query(`DELETE FROM role_grants r WHERE r.user_id=$1 AND NOT EXISTS (
     SELECT FROM jsonb_to_recordset($2::jsonb) AS g(role text,campus_id uuid,department_id uuid)
     WHERE (r.role,r.campus_id,r.department_id) IS NOT DISTINCT FROM (g.role,g.campus_id,g.department_id)
@@ -108,9 +110,8 @@ export function adminRoutes(router, secure, settings) {
 
   router.patch('/admin/users/:id', secure(async (db, ctx, req) => {
     const id = parse(uuid, req.params.id);
-    const body = parse(updateSchema, req.body);
-    // Self-profile changes belong in a separate profile service. The admin entry point can change permissions.
     if (id === ctx.actorId) throw forbidden('user', id, 'SELF_USER_ADMIN');
+    const body = parse(updateSchema, req.body);
     const user = await getManagedUser(db, ctx, id);
     checkVersion(wantedVersion(req), user);
     await validScopes(db, body.grants ?? [], body.department_id);
@@ -150,15 +151,80 @@ export function adminRoutes(router, secure, settings) {
     return { version: next.version, invitation };
   }));
 
-  router.get('/admin/audit', secure(async (db, ctx, req) => {
-    requirePermission(ctx, 'audit.read', { type: 'audit' });
-    const { limit = 25, cursor, actor, object } = parse(page.extend({ actor: uuid.optional(), object: uuid.optional() }), req.query);
-    const rows = (await db.query(`SELECT ${auditHistoryColumns}
-      FROM audit_events e WHERE ($1::uuid IS NULL OR (e.occurred_at,e.id) <
-        (SELECT a.occurred_at,a.id FROM audit_events a WHERE a.id=$1))
-        AND ($2::uuid IS NULL OR actor_id=$2) AND ($3::uuid IS NULL OR object_id=$3)
-      ORDER BY occurred_at DESC,id DESC LIMIT $4`, [cursor ?? null, actor ?? null, object ?? null, limit + 1])).rows;
-    await audit(db, ctx, 'audit.history_read', 'audit', null, { changes: { count: Math.min(rows.length, limit) } });
-    return paginate(rows, limit);
+  router.get('/admin/audit',secure(async (db,ctx,req) => {
+    const access = historyAccess(ctx);
+    const filters = checkedHistoryFilters(page.extend(historyFilters),req.query);
+    const { limit=25,cursor } = filters;
+    const rows = await historyRows(db,access,filters,cursor,limit+1);
+    await audit(db,ctx,'audit.history_read','audit',null,{ changes:{ count:Math.min(rows.length,limit) } });
+    return paginate(rows,limit);
   }));
+
+  router.post('/admin/audit/export',secure(async (db,ctx,req) => {
+    const access = historyAccess(ctx);
+    const { purpose,...filters } = checkedHistoryFilters(z.strictObject({ ...historyFilters,
+      purpose:z.enum(['Management review','Compliance review']) }),req.body);
+    const rows = await historyRows(db,access,filters,null,50001);
+    if (rows.length>50000) throw new Problem(422,'EXPORT_LIMIT','Filter history to at most 50,000 rows.');
+    await audit(db,ctx,'audit.history_exported','audit',null,{ purpose,changes:{ count:rows.length } });
+    const columns = ['occurred_at','actor','actor_id','office','action','object_type','object_id','changes','purpose','request_id'];
+    return csvDownload('audit-history.csv',columns,rows.map(row => ({ ...row,
+      occurred_at:row.occurred_at.toISOString(),changes:JSON.stringify(row.changes) })));
+  }));
+}
+
+const historyFilters = {
+  actor:uuid.optional(),object:uuid.optional(),
+  office:z.enum(['administration','admissions','accounts','timetable','campus_desk','placement','system']).optional(),
+  from:z.iso.date().optional(),to:z.iso.date().optional()
+};
+
+function checkedHistoryFilters(schema,data) {
+  const filters = parse(schema,data);
+  if (filters.from && filters.to && filters.to<filters.from) {
+    throw new Problem(400,'INVALID_DATE_RANGE','The end date must be on or after the start date.');
+  }
+  return filters;
+}
+
+function historyAccess(ctx) {
+  const scope = permissionScopes(ctx,'admissions.history');
+  if (ctx.grants.some(g => g.role==='system_admin' && !g.campus_id && !g.department_id)) {
+    requirePermission(ctx,'audit.read',{ type:'audit' });
+    return { all:true,scope,actor:ctx.actorId };
+  }
+  if (scope==='[]') throw forbidden('audit');
+  return { all:false,scope,actor:ctx.actorId };
+}
+
+async function historyRows(db,access,filters,cursor,limit) {
+  return (await db.query(`SELECT ${auditHistoryColumns},u.name AS actor, classification.office
+    FROM audit_events e JOIN users u ON u.id=e.actor_id JOIN organizations org ON org.id=e.organization_id
+    LEFT JOIN approvals ap ON e.object_type='approval' AND ap.id=e.object_id
+    LEFT JOIN office_records r ON r.id=ap.record_id OR (e.object_type='office_record' AND r.id=e.object_id)
+    LEFT JOIN application_documents doc ON e.object_type='application_document' AND doc.id=e.object_id
+    LEFT JOIN applications a ON a.id=doc.application_id OR (e.object_type='application' AND a.id=e.object_id)
+    LEFT JOIN enquiries en ON e.object_type='enquiry' AND en.id=e.object_id
+    CROSS JOIN LATERAL (SELECT CASE
+      WHEN r.office IS NOT NULL THEN r.office
+      WHEN e.object_type IN ('application','application_document','enquiry','admissions_report','deletion_request')
+        OR split_part(e.action,'.',1) IN ('application','document','enquiry','ai','official_verification') THEN 'admissions'
+      WHEN split_part(e.action,'.',1) IN ('payment','fee','bank','ledger','receipt') THEN 'accounts'
+      WHEN split_part(e.action,'.',1) IN ('timetable','workload') THEN 'timetable'
+      WHEN split_part(e.action,'.',1) IN ('booking','service_request') THEN 'campus_desk'
+      WHEN split_part(e.action,'.',1) IN ('opening','shortlist') THEN 'placement'
+      WHEN split_part(e.action,'.',1) IN ('user','master','rule','setting','audit') THEN 'administration'
+      ELSE 'system' END AS office) classification
+    WHERE ($1::uuid IS NULL OR (e.occurred_at,e.id) <
+      (SELECT x.occurred_at,x.id FROM audit_events x WHERE x.id=$1))
+    AND ($2::uuid IS NULL OR e.actor_id=$2) AND ($3::uuid IS NULL OR e.object_id=$3)
+    AND ($4::text IS NULL OR classification.office=$4)
+    AND ($5::date IS NULL OR e.occurred_at >= $5::timestamp AT TIME ZONE org.timezone)
+    AND ($6::date IS NULL OR e.occurred_at < ($6::date+1)::timestamp AT TIME ZONE org.timezone)
+    AND ($7::bool OR e.actor_id=$8 OR (classification.office='admissions' AND
+      ((a.id IS NOT NULL AND ${scopeSQL('a',9)}) OR (r.id IS NOT NULL AND ${scopeSQL('r',9)})
+       OR (en.id IS NOT NULL AND ${scopeSQL('en',9)}))))
+    ORDER BY e.occurred_at DESC,e.id DESC LIMIT $10`,
+  [cursor ?? null,filters.actor ?? null,filters.object ?? null,filters.office ?? null,filters.from ?? null,filters.to ?? null,
+    access.all,access.actor,access.scope,limit])).rows;
 }
