@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { audit } from './audit.js';
+import { audit, auditHistoryColumns } from './audit.js';
 import { one } from './db.js';
 import { checkVersion, email, forbidden, label, missing, page, paginate, parse, Problem, uuid, wantedVersion } from './errors.js';
 import { requirePermission, roles } from './permissions.js';
@@ -153,7 +153,7 @@ export function adminRoutes(router, secure, settings) {
   router.get('/admin/audit', secure(async (db, ctx, req) => {
     requirePermission(ctx, 'audit.read', { type: 'audit' });
     const { limit = 25, cursor, actor, object } = parse(page.extend({ actor: uuid.optional(), object: uuid.optional() }), req.query);
-    const rows = (await db.query(`SELECT id,actor_id,occurred_at,action,object_type,object_id,request_id,changes,purpose
+    const rows = (await db.query(`SELECT ${auditHistoryColumns}
       FROM audit_events e WHERE ($1::uuid IS NULL OR (e.occurred_at,e.id) <
         (SELECT a.occurred_at,a.id FROM audit_events a WHERE a.id=$1))
         AND ($2::uuid IS NULL OR actor_id=$2) AND ($3::uuid IS NULL OR object_id=$3)

@@ -116,14 +116,6 @@ function versionOptions(form, body, version) {
   return { version, key: form.requestKey };
 }
 
-function canEdit(office, record) {
-  return has(office + '.write') && record.owner_id === app.user.id && app.user.grants.some(grant =>
-    ['admissions','admissions_head','accounts'].includes(grant.role)
-    && (office === 'admissions' ? grant.role.startsWith('admissions') : grant.role === 'accounts')
-    && (!grant.campus_id || grant.campus_id === record.campus_id)
-    && (!grant.department_id || grant.department_id === record.department_id));
-}
-
 function entry(title, description, status, controls) {
   return element('article', { class: 'entry' },
     element('div', { class: 'entry-heading' }, element('h3', {}, title), status ? state(status) : null),
@@ -194,7 +186,17 @@ async function loadRecord(office, id) {
       approval.decision_reason ?? approval.request_reason ?? ('Requested ' + date(approval.created_at)), approval.status));
   }
   const pending = record.approvals.find(approval => approval.status === 'pending' && approval.requester_id === app.user.id);
-  if (pending && canEdit(office, record)) {
+  if (record.access.history) {
+    const history = panel('Record history');
+    const load = action('Show history', async () => {
+      await appendPages(history, '/records/' + id + '/history', row =>
+        entry(row.action.replaceAll(/[._]/g, ' '), date(row.occurred_at)));
+      load.remove();
+    });
+    history.append(load);
+    tools.append(history);
+  }
+  if (pending && record.access.edit) {
     const form = element('form', {}, field('Withdrawal reason', 'reason', { required: '', minlength: 5, maxlength: 500 }),
       submitButton('Withdraw request'));
     submitForm(form, async data => {
@@ -216,7 +218,7 @@ async function loadRecord(office, id) {
       })] : []));
   }
   if (!record.attachments.length) files.append(empty('No files have been attached.'));
-  if (canEdit(office, record) && record.status === 'draft') {
+  if (record.access.edit && record.status === 'draft') {
     const file = field('Choose a PDF, JPEG or PNG up to 10 MB', 'file', { type: 'file', accept: 'application/pdf,image/jpeg,image/png', required: '' });
     const form = element('form', {}, file, submitButton('Upload for scanning'));
     let selectionKey = crypto.randomUUID();
@@ -243,7 +245,7 @@ async function loadRecord(office, id) {
         notice('Draft removed.');
       }, 'danger')));
   }
-  if (canEdit(office, record) && ['draft','approved'].includes(record.status) && !record.approvals.some(row => row.status === 'pending')) {
+  if (record.access.edit && ['draft','approved'].includes(record.status) && !record.approvals.some(row => row.status === 'pending')) {
     const { items } = await api('/records/' + id + '/approvers');
     const correcting = record.status === 'approved';
     const form = element('form', {}, select('Approver', 'approver_id', items.map(item => [item.id, item.name])),
@@ -258,7 +260,7 @@ async function loadRecord(office, id) {
     });
     tools.append(panel(correcting ? 'Request a correction' : 'Request approval', items.length ? form : empty('No eligible approver is assigned to this office and campus.')));
   }
-  if (has(office + '.files')) files.append(action('Show protected fields', async () => {
+  if (record.access.private_fields) files.append(action('Show protected fields', async () => {
     const data = await api('/records/' + id + '/private-fields');
     const sensitive = element('dl', {}, Object.entries(data).flatMap(([key,value]) =>
       [element('dt', {}, key.replaceAll('_',' ')), element('dd', {}, value)]));
@@ -274,10 +276,12 @@ function nonempty(data) {
   return Object.fromEntries(Object.entries(data).filter(([, value]) => value !== ''));
 }
 function privateFields(office) {
-  return office === 'admissions'
-    ? [field('Last four identity digits', 'identity_digits', { pattern: '[0-9]{4}', maxlength: 4, inputmode: 'numeric' }),
-      field('Guardian phone with country code', 'guardian_phone', { type: 'tel', maxlength: 16, placeholder: '+91…' })]
-    : [field('Bank reference', 'bank_reference', { maxlength: 64 })];
+  return [
+    office === 'admissions'
+      ? field('Last four identity digits', 'identity_digits', { pattern: '[0-9]{4}', maxlength: 4, inputmode: 'numeric' })
+      : field('Bank reference', 'bank_reference', { maxlength: 64 }),
+    field('Guardian phone with country code', 'guardian_phone', { type: 'tel', maxlength: 16, placeholder: '+91…' })
+  ];
 }
 
 async function loadApprovals() {

@@ -122,7 +122,9 @@ before(async () => {
     pool, settings, storage: memoryStorage, report: error => telemetry.push(error),
     register(router, secure) {
       router.post('/test-ai', secure(async (db, ctx) => {
-        requirePermission(ctx, 'admissions.ai');
+        const scope = await one(db, `SELECT organization_id,campus_id,id AS department_id
+          FROM departments WHERE name='Computer Applications' ORDER BY id LIMIT 1`);
+        requirePermission(ctx, 'admissions.ai', { scope });
         return { accepted: true };
       }, { ai: true }));
     }
@@ -227,6 +229,57 @@ test('offices, departments and campuses scope record visibility, and prior write
   const audit = await inTenant(malwa,db => one(db,"SELECT * FROM audit_events WHERE action='record.exported' AND actor_id=$1 ORDER BY occurred_at DESC LIMIT 1",[registrar.id]));
   assert.equal(audit.purpose,'Management review');
   assert.ok(audit.request_id);
+});
+
+test('office contact, payment approvals and audit views enforce their own access rules', async () => {
+  await pool.query('DELETE FROM campus.public_rate_limits');
+  const accountant = await staff('accounts');
+  const finance = await staff('finance');
+  const registrar = await staff('registrar');
+  const admin = await staff('admin');
+  const admissions = await staff('admissions');
+
+  const phone = '+919800000016';
+  const bank = 'BANK-CAMPUS-TEST';
+  const payment = await record(accountant, accounts, 'accounts', { bank_reference: bank, guardian_phone: phone });
+  const paymentPath = '/records/' + payment.id;
+  assert.deepEqual(expect(await api(accountant, paymentPath + '/private-fields'), 200), {
+    guardian_phone: phone, bank_reference: bank
+  });
+  assert.deepEqual(expect(await api(finance, paymentPath + '/private-fields'), 200), { bank_reference: bank });
+  expect(await api(registrar, paymentPath), 403);
+  expect(await api(registrar, '/exports/records', {
+    method: 'POST', body: { office: 'accounts', purpose: 'Management review' }
+  }), 403);
+  expect(await api(admin, paymentPath + '/private-fields'), 403);
+
+  const pending = expect(await api(accountant, paymentPath + '/approvals', {
+    method: 'POST', version: payment.version, key: randomUUID(), body: { kind: 'initial', approver_id: finance.id }
+  }), 201);
+  const decision = '/approvals/' + pending.id + '/decision';
+  const request = { method: 'POST', version: pending.version, body: { decision: 'approve' } };
+  expect(await api(registrar, decision, request), 403);
+  expect(await api(finance, decision, request), 200);
+
+  const application = await record(admissions, main, 'admissions', { guardian_phone: phone });
+  const applicationPath = '/records/' + application.id;
+  assert.deepEqual(expect(await api(registrar, applicationPath + '/private-fields'), 200), { guardian_phone: phone });
+  expect(await api(finance, applicationPath + '/private-fields'), 403);
+  expect(await api(admissions, applicationPath + '/history'), 403);
+  await inTenant(malwa, db => db.query(`INSERT INTO audit_events
+    (organization_id,actor_id,action,object_type,object_id,request_id,changes,purpose)
+    VALUES ($1,$2,'record.updated','office_record',$3,$4,$5,$6)`,
+  [malwa.id, admissions.id, application.id, randomUUID(), { guardian_phone: phone }, phone]));
+
+  for (const history of [
+    expect(await api(registrar, applicationPath + '/history'), 200),
+    expect(await api(admin, '/admin/audit?object=' + application.id), 200)
+  ]) {
+    const change = history.items.find(item => item.action === 'record.updated');
+    assert.deepEqual(change.changes, { redacted: true });
+    assert.equal(change.purpose, null);
+    assert.ok(!JSON.stringify(history).includes(phone));
+  }
 });
 
 test('named approvals are versioned, audit with the action, and corrections preserve the prior decision', async () => {

@@ -50,7 +50,9 @@ export async function publish(db, ctx, scope, type, objectId, producerKey, { dis
 
 function jobScope(ctx, job) {
   const cap = job.office + '.jobs';
-  if (!allows(ctx, cap, job)) throw missing('job', job.id);
+  const scope = { ...job, organization_id: ctx.organizationId };
+  if (!allows(ctx, cap, scope)) throw missing('job', job.id);
+  return scope;
 }
 
 const jobView = `j.id,j.integration,j.status,j.attempts,j.max_retries,j.last_error,j.available_at,j.version,
@@ -86,9 +88,9 @@ export function jobRoutes(router, secure) {
     const reference = await one(db, `SELECT j.id,o.object_id,o.event_type,o.office,o.campus_id,o.department_id
       FROM jobs j JOIN outbox o ON (j.organization_id,j.event_id)=(o.organization_id,o.id) WHERE j.id=$1`, [id]);
     if (!reference) throw missing('job', id);
-    jobScope(ctx, reference);
+    const scope = jobScope(ctx, reference);
     requirePermission(ctx, reference.office === 'system' ? 'system.jobs' : reference.office + '.write',
-      { type: 'job', id, scope: reference });
+      { type: 'job', id, scope });
     if (reference.event_type === 'file.store') {
       const file = await one(db, "SELECT id FROM private_files WHERE id=$1 AND status='failed' FOR UPDATE", [reference.object_id]);
       if (!file) throw new Problem(409, 'JOB_NOT_RETRYABLE', 'This upload can no longer be retried.');

@@ -32,6 +32,14 @@ Use organization `riverdale` with `admissions@riverdale.example` to verify the s
 
 Run `npm run check` and `npm run audit`. Run `node --env-file=.env.test --test --test-concurrency=1` against a **disposable** database with `NODE_ENV=test`, migrated and seeded first. The test suite uses real PostgreSQL and a file-store fixture. It changes test data and login counters.
 
+## Role enforcement
+
+The staff workspace checks the shared role policy on each request. A single active grant must cover the action, campus and department. Accounts can see a guardian phone on its own office records. Finance Heads can see payment references and decide assigned approvals. The Registrar can read scoped Admissions record history. The system audit and record history show event metadata with change values redacted.
+
+The policy also defines access for the planned applicant, student, timetable, guardian, campus desk and placement modules. Those modules supply the resource and its current relationship facts from their own services. Applicant access requires a verified mobile identity from the session. Owner, publication, enrollment, guardian verification, topic access and placement consent facts come from the database. Evaluate those facts before returning rows or counts and recheck them within the transaction that writes or shares protected data.
+
+`requirePermission` checks the requested action against the supplied tenant and scope. `requirePermissionScopes` supplies campus and department filters for staff lists with scope-only permissions. Relationship-based permissions need a resource check and have no scope-only list access. Report endpoints must select aggregates for collection reports and shared teacher totals. [OWASP authorization guidance](https://cheatsheetseries.owasp.org/cheatsheets/Authorization_Cheat_Sheet.html), [NIST role-based access control](https://tsapps.nist.gov/publication/get_pdf.cfm?pub_id=916402), [PeopleSoft delegated access](https://docs.oracle.com/en/applications/peoplesoft/campus-solutions/9.2.038/campus-community-fundamentals/understanding-delegated-access.html)
+
 ## Deploy the thin demo
 
 The [Render blueprint](../../render.yaml) defines the HTTPS app and background worker. The [Dockerfile](../../Dockerfile) supports container hosting as well.
