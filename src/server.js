@@ -12,7 +12,7 @@ try {
   pool = connect(settings.DATABASE_URL, settings);
   await verifyRuntimeRole(pool);
   const app = createApp({ pool, settings, storage: createStorage(settings), report });
-  const server = app.listen(settings.PORT, '0.0.0.0', () => log('http.started'));
+  const server = app.listen(settings.PORT, settings.BIND_HOST, () => log('http.started'));
   server.requestTimeout = 30000;
   server.headersTimeout = 10000;
   server.on('error', () => {

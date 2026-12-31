@@ -52,8 +52,9 @@ jobs:
       - run: npm run migrate
       - run: npm run seed
       - run: npm test
-      - name: Build and scan image
+      - name: Build release image
+        run: docker build -t campus-intelligence:verify .
+      - name: Scan release image
         run: |
-          docker build -t campus-intelligence:verify .
           docker save campus-intelligence:verify -o "$RUNNER_TEMP/campus-image.tar"
-          docker run --rm -v "$RUNNER_TEMP:/scan:ro" ghcr.io/aquasecurity/trivy:0.77.0 image             --input /scan/campus-image.tar --scanners vuln --severity HIGH,CRITICAL --exit-code 1
+          docker run --rm -v "$RUNNER_TEMP:/scan:ro" ghcr.io/aquasecurity/trivy:0.77.0 image             --input /scan/campus-image.tar --no-progress --scanners vuln --severity HIGH,CRITICAL --exit-code 1

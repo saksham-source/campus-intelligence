@@ -8,6 +8,7 @@ const envSchema = z.object({
   DATABASE_CA: z.string().optional(),
   APP_ORIGIN: origin,
   PORT: z.coerce.number().int().min(1).max(65535).default(3000),
+  BIND_HOST: z.string().min(1).optional(),
   TRUST_PROXY_HOPS: z.coerce.number().int().min(0).max(3).default(0),
   SECURITY_KEY: key,
   FIELD_KEYS: z.string().min(1),
@@ -39,6 +40,7 @@ export function config(env = process.env) {
   }
   return {
     ...values,
+    BIND_HOST: values.BIND_HOST ?? (values.NODE_ENV === 'production' ? '0.0.0.0' : '127.0.0.1'),
     securityKey: Buffer.from(values.SECURITY_KEY, 'base64'),
     fieldKeys: new Map(Object.entries(fieldKeys).map(([id, value]) => [id, Buffer.from(value, 'base64')])),
     production: values.NODE_ENV === 'production'
