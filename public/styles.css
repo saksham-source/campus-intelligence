@@ -1040,3 +1040,136 @@ button.bank-queue-row {
   .finance-inline { flex-wrap: wrap; }
   .finance-age li { column-gap: .45rem; }
 }
+
+.phase-split {
+  display: grid;
+  grid-template-columns: minmax(0, 1.45fr) minmax(0, 1fr);
+  align-items: start;
+  gap: 1rem;
+}
+.phase-split > *, .phase-policy-body { min-width: 0; }
+.phase-fields, .phase-metrics, .phase-room-map {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 10rem), 1fr));
+  gap: .8rem;
+}
+.phase-metrics { margin-block: .25rem; }
+.phase-metric {
+  display: grid;
+  align-content: start;
+  gap: .2rem;
+  padding: .9rem 1rem;
+  border: 1px solid var(--line);
+  border-top: 3px solid var(--accent);
+  border-radius: .65rem;
+  background: var(--surface);
+}
+.phase-metric strong {
+  font-size: clamp(1.3rem, 3vw, 1.95rem);
+  font-variant-numeric: tabular-nums;
+  line-height: 1.18;
+}
+.phase-metric span, .phase-metric small { color: var(--muted); }
+.phase-workspace-picker { max-width: 38rem; }
+.phase-toolbar, .phase-inline, .phase-actions, .phase-line {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: .65rem;
+}
+.phase-toolbar, .phase-inline { align-items: end; }
+.phase-toolbar > label, .phase-inline > label { min-width: min(100%, 9.5rem); }
+.phase-toolbar > label:has(select) { max-width: 100%; }
+.phase-actions > :is(button,a), .phase-toolbar > button, .phase-inline > button { align-self: end; }
+.phase-line p, .phase-line h3 { margin: 0; }
+.phase-toolbar button, .phase-inline button, .phase-actions button { text-wrap: balance; }
+.phase-checkbox {
+  display: flex;
+  align-items: center;
+  gap: .55rem;
+  min-height: 2.65rem;
+}
+.phase-checkbox input { width: 1.05rem; height: 1.05rem; flex: none; accent-color: var(--accent); }
+.phase-list, .phase-load-list { display: grid; gap: .65rem; }
+.phase-list-item, .phase-load {
+  padding: .8rem .9rem;
+  border-bottom: 1px solid var(--line);
+  overflow-wrap: anywhere;
+}
+.phase-load { background: var(--surface-alt); border-radius: .55rem; }
+.phase-load h3 { flex: 1; }
+.phase-load-stat { display: flex; flex-wrap: wrap; gap: 1rem; margin: .35rem 0 .1rem; }
+.phase-load-stat dt { font-size: .78rem; color: var(--muted); }
+.phase-load-stat dd { margin: 0; font-weight: 700; }
+.phase-meter { position: relative; margin-top: .35rem; }
+.phase-meter meter { display: block; width: 100%; height: .95rem; accent-color: var(--accent); }
+.phase-meter meter::-webkit-meter-optimum-value { background: var(--accent); }
+.phase-meter[data-overload=true] meter::-webkit-meter-optimum-value { background: var(--peach-ink); }
+.phase-meter-marker { position: absolute; inset: 0 auto 0 calc(100% - 2px); border-left: 2px solid var(--accent-hover); }
+@supports (left: calc(attr(data-limit type(<number>)) * 1%)) {
+  .phase-meter-marker { left: calc(attr(data-limit type(<number>)) * 1% - 2px); }
+}
+.phase-quick-list { padding-left: 1.25rem; }
+.phase-quick-list li { margin: .25rem 0; }
+.phase-quick-list button { text-align: left; }
+.phase-table-scroll {
+  max-width: 100%;
+  overflow: auto;
+  border: 1px solid var(--line);
+  border-radius: .55rem;
+}
+.phase-table { border-spacing: 0; width: 100%; text-align: left; }
+.phase-table th, .phase-table td { padding: .55rem .7rem; border-bottom: 1px solid var(--line); vertical-align: top; }
+.phase-table thead { background: var(--surface-alt); }
+.phase-table tbody tr:last-child > * { border-bottom: 0; }
+.phase-week { min-width: 55rem; table-layout: fixed; }
+.phase-week th:first-child { width: 5.6rem; }
+.phase-week td { padding: .45rem; border-inline-start: 1px solid var(--line); }
+.phase-week tbody th { background: var(--surface-alt); font-variant-numeric: tabular-nums; }
+.phase-meeting {
+  display: grid;
+  width: 100%;
+  padding: .45rem .55rem;
+  margin: 0 0 .3rem;
+  border: 1px solid var(--line);
+  border-inline-start: 3px solid var(--accent);
+  border-radius: .45rem;
+  background: var(--surface-alt);
+  text-align: left;
+  overflow-wrap: anywhere;
+}
+.phase-meeting span { font-size: .74rem; color: var(--muted); }
+.phase-meeting[data-conflict=true] { background: var(--peach); border-inline-start-color: var(--peach-ink); }
+.phase-meeting .phase-conflict-label { color: var(--peach-ink); font-weight: 700; }
+.phase-meeting-detail:not(:empty), .phase-job:not(:empty), .phase-feedback:not(:empty) {
+  padding: .8rem;
+  border-inline-start: 3px solid var(--accent);
+  background: var(--surface-alt);
+  overflow-wrap: anywhere;
+}
+.phase-finding { background: var(--peach); color: var(--ink); padding: .65rem; border-radius: .45rem; }
+.phase-alert { color: var(--peach-ink); font-weight: 700; }
+.phase-good { color: var(--lime-ink); font-weight: 700; }
+.phase-room-map article { border: 1px solid var(--line); border-radius: .55rem; padding: .75rem; background: var(--surface-alt); }
+.phase-room-map article p { margin: .25rem 0; }
+.phase-booking-calendar th:first-child { width: 10rem; }
+.phase-booking-calendar th small { display: block; color: var(--muted); font-weight: 400; }
+.phase-room-block { display: block; padding: .25rem .4rem; margin-bottom: .25rem; background: var(--lavender); color: var(--lavender-ink); border-radius: .3rem; font-size: .75rem; }
+.phase-room-block[data-source=timetable] { background: var(--blue); color: var(--blue-ink); }
+.phase-timeline { display: flex; flex-wrap: wrap; gap: .45rem; padding: 0; list-style: none; }
+.phase-timeline li { padding: .3rem .6rem; border: 1px solid var(--line); border-radius: 1rem; color: var(--muted); }
+.phase-timeline li[data-done=true] { color: var(--lavender-ink); background: var(--lavender); }
+.phase-timeline li[aria-current=step] { font-weight: 700; border-color: var(--accent); }
+@media (max-width: 950px) { .phase-split { grid-template-columns: minmax(0, 1fr); } }
+@media (max-width: 540px) {
+  .phase-metrics { grid-template-columns: repeat(2,minmax(0,1fr)); }
+  .phase-toolbar > label, .phase-inline > label { width: 100%; }
+}
+@media print {
+  :is(#rail,#feedback,.workspace-header,.phase-no-print,.phase-toolbar,.phase-workspace-picker,.phase-meeting-detail) { display: none !important; }
+  .phase-print-schedule .phase-table-scroll { overflow: visible; }
+  .phase-print-schedule .phase-week { min-width: 0; }
+  .phase-print-schedule .phase-week th:first-child { width: 3.4rem; }
+  .phase-meeting { font-size: 9pt; break-inside: avoid; }
+  .phase-meeting span { font-size: 7pt; }
+}

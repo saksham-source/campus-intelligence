@@ -1,3 +1,4 @@
+import { consumeAllocation, consumeEnrollment, solveTimetableAdapter } from './timetable-records.js';
 import { legacyImportAdapter } from './legacy-exchange.js';
 import { gatewayRefundAdapter } from './finance-corrections.js';
 import { gatewayCaptureAdapter } from './payment-gateway.js';
@@ -31,7 +32,11 @@ try {
       'record.approved': async () => {},
       'record.corrected': async () => {},
       first_instalment_paid: enrollmentAdapter,
-      student_enrolled: async () => {}
+      student_enrolled: consumeEnrollment,
+      allocation_approved: consumeAllocation,
+      timetable_solve: solveTimetableAdapter,
+      timetable_published: async () => {},
+      timetable_notice_ready: async () => {}
     }
   });
   log('worker.started');

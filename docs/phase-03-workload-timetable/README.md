@@ -50,6 +50,8 @@ Seed a separate section fixture with a valid published timetable and enough room
 - Let staff and students select the place, describe and categorize the problem, then add a photo or skip it in the last step before submitting. Preserve entries when going back and show received-to-solved progress after submission. Apply editable priority from the PRD rules and track first-response and resolution targets. Use 15 minutes/4 hours for critical, 1 hour/1 day for high, 4 hours/3 days for normal and 1 day/10 days for low. Count working hours except for critical reports, which use elapsed time and show the approved emergency contact. Show technician assignment, waiting, progress and resolution with history. Let the requester confirm or reopen within three days. Suggest joining duplicate reports, escalate overdue requests to the campus administrator, and export utilization and open requests.
 - Include the suggested campus map, smallest suitable room suggestion and recurring equipment issue report. Exercise the institutional booking, priority and response-time settings on synthetic records.
 
+[Local walkthrough and verification evidence](verification.md)
+
 ## Exit checks
 
 - [ ] **T-08, T-09:** Show 34 versus 30 and the teacher clash. Apply the two-group repair, verify zero conflicts and two of 64 meetings changed, and confirm the studio shows workloads of 18/18 and 16/18. Download the section PDF and ICS and verify they reflect the permitted published schedule while a new draft awaits approval.

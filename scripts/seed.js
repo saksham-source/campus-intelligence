@@ -1,3 +1,4 @@
+import { seedAcademics } from './seed-academics.js';
 import { randomUUID } from 'node:crypto';
 import { connect, one, transaction } from '../src/db.js';
 import { hashPassword } from '../src/security.js';
@@ -76,6 +77,7 @@ try {
   for (const slug of ['malwa','riverdale']) {
     await seedAdmissions(pool,slug,securityKey);
     await seedBankDemo(pool,slug,securityKey);
+    await seedAcademics(pool,slug,hash);
   }
   console.log('Synthetic organizations available: malwa and riverdale.');
 } finally {

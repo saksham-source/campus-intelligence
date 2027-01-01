@@ -1,3 +1,5 @@
+import { consumeAllocation, consumeEnrollment, solveTimetableAdapter } from '../src/timetable-records.js';
+import { addDays,campusToday } from '../src/academic-load.js';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
@@ -59,7 +61,11 @@ const worker = makeWorker({
     'record.approved': async () => {},
     'record.corrected': async () => {},
     first_instalment_paid: enrollmentAdapter,
-    student_enrolled: async () => {},
+    student_enrolled: consumeEnrollment,
+    allocation_approved: consumeAllocation,
+    timetable_solve: solveTimetableAdapter,
+    timetable_published: async () => {},
+    timetable_notice_ready: async () => {},
     legacy_exchange:legacyImportAdapter(settings),
     gateway_refund:gatewayRefundAdapter(settings),
     payment_gateway: async ({ job,run,idempotencyKey }) => {
@@ -1756,6 +1762,23 @@ test('the Sanjay Verma bank line replays RCT-2026-1129 and hands Section B to th
       ON CONFLICT (organization_id,year) DO UPDATE SET last_number=1128 WHERE fee_receipt_counters.last_number<1128`,[malwa.id]);
     return { app,plan };
   });
+  // Earlier finance cases may have enrolled another synthetic learner into the same demo intake.
+  // Keep those enrollments and remove only a reserved synthetic seat before this focused case.
+  await transaction(owner,malwa.id,async db=>{
+    const row = await one(db,`SELECT s.id,count(e.student_id)::int AS count FROM sections s
+      JOIN applications a ON a.intake_id=s.intake_id AND a.id=$1
+      LEFT JOIN section_enrollments e ON e.section_id=s.id WHERE s.name='Section B' GROUP BY s.id`,[fixture.app.id]);
+    const extra = row.count-33;
+    if (extra>0) {
+      const seats = (await db.query(`SELECT m.student_id FROM academic_group_members m
+        JOIN academic_groups g ON g.id=m.group_id
+        JOIN students s ON s.id=m.student_id WHERE m.section_id=$1 AND g.name='B2'
+        AND s.student_no LIKE 'STU-SECTION-B-%' ORDER BY s.student_no DESC LIMIT $2`,[row.id,extra])).rows.map(r=>r.student_id);
+      assert.equal(seats.length,extra);
+      await db.query('DELETE FROM academic_group_members WHERE section_id=$1 AND student_id=ANY($2::uuid[])',[row.id,seats]);
+      await db.query('DELETE FROM section_enrollments WHERE section_id=$1 AND student_id=ANY($2::uuid[]) AND application_id IS NULL',[row.id,seats]);
+    }
+  });
   const riya = await applicant(caseMobile);
   const accepted = expect(await api(riya,appPath(fixture.app.id)+'/accept',{
     method:'POST',version:fixture.app.version,body:{ confirm:true }
@@ -1791,6 +1814,7 @@ test('the Sanjay Verma bank line replays RCT-2026-1129 and hands Section B to th
   const pdf = await api(accountant,'/fee-receipts/'+posted.receipts[0].id+'/pdf');
   assert.equal(expect(pdf,200).subarray(0,5).toString(),'%PDF-');
   await worker({ batch:100 });
+  await worker({ batch:100 });
   const { enrollments:[enrolled] } = expect(await api(accountant,path),200);
   assert.equal(enrolled.status,'enrolled');
   const recordPath = '/students/'+enrolled.student_id+'/admissions-record';
@@ -1804,6 +1828,95 @@ test('the Sanjay Verma bank line replays RCT-2026-1129 and hands Section B to th
   expect(await api(accountant,handoffs+'/'+fixture.app.id+'/findings',finding),403);
   expect(await api(coordinator,handoffs+'/'+fixture.app.id+'/findings',finding),201);
   assert.equal(expect(await api(admissions,recordPath),200).items[0].timetable_outcome,'conflict');
+
+  await pool.query('DELETE FROM campus.public_rate_limits');
+  const department = await staff('department');
+  const registrar = await staff('registrar');
+  const query = scope => '?'+new URLSearchParams({ term_id:scope.term_id,department_id:scope.department_id });
+  const workspaces = expect(await api(department,'/workload/workspaces'),200).items;
+  const teaching = workspaces.find(w=>w.term==='DCA teaching term');
+  const impossible = workspaces.find(w=>w.term==='DCA lab capacity practice');
+  assert.ok(teaching && impossible);
+  const term = query(teaching);
+  const offers = expect(await api(department,'/workload'+term),200).offerings;
+  const groups = offers.filter(o=>o.course==='Database Lab' && o.group);
+  assert.deepEqual(groups.map(o=>o.students),[17,17]);
+  const leena = await staff('leena');
+  const kulkarni = await staff('neha');
+  const rao = await staff('arjun');
+  const both = { method:'POST',body:{ offering_ids:groups.map(g=>g.id),teacher_id:kulkarni.id } };
+  const invalid = await api(department,'/workload/assignments',both);
+  expect(invalid,422,'LOAD_LIMIT');
+  assert.deepEqual(invalid.body.error.fields,{ total_hours:20,limit_hours:18 });
+  expect(await api(department,'/workload/assignments',{ method:'POST',body:{ offering_ids:[groups[0].id],teacher_id:leena.id } }),422,'NOT_QUALIFIED');
+  const stable = api(riya,'/timetables/mine');
+  assert.equal(expect(await stable,200).items[0].number,2);
+  assert.ok(expect(await api(coordinator,'/timetables'+term),200).items.some(v=>v.status==='published' && v.number===2));
+
+  const before = expect(await api(coordinator,'/timetables'+term),200).items.find(v=>v.number===3);
+  const draft = expect(await api(coordinator,'/timetables/'+before.id),200);
+  assert.deepEqual(draft.findings.map(f=>f.code),['ROOM_CAPACITY','TEACHER_CLASH']);
+  assert.equal(draft.findings[0].students,34);
+  assert.equal(draft.findings[0].capacity,30);
+  const capacityFixture = expect(await api(coordinator,'/timetables'+query(impossible)),200).items[0];
+  const failed = await api(coordinator,'/timetables/'+capacityFixture.id+'/generate',{ method:'POST',version:capacityFixture.version,body:{ engine:'starter' } });
+  expect(failed,422,'NOT_SOLVABLE');
+  assert.equal(failed.body.error.fields.required_hours,34);
+  assert.equal(failed.body.error.fields.available_hours,30);
+  for (const [group,teacher,expected] of [[groups[0],kulkarni,18],[groups[1],rao,16]]) {
+    const assigned = expect(await api(department,'/workload/assignments',{ method:'POST',
+      body:{ offering_ids:[group.id],teacher_id:teacher.id } }),201);
+    assert.equal(assigned.teacher.total_hours,expected);
+  }
+  const summary = expect(await api(registrar,'/workload/summary'+term),200);
+  assert.equal(summary.min_hours,10);
+  assert.equal(summary.max_hours,18);
+  expect(await api(leena,'/workload'+term),403);
+  assert.equal(expect(await api(leena,'/workload/mine'),200).workload.name,"Leena D'Souza");
+  expect(await api(leena,'/workload/mine/requests',{ method:'POST',body:{ category:'data_error',reason:'Please verify my recorded teaching hours.' } }),201);
+  const run = expect(await api(coordinator,'/timetables/'+draft.id+'/repairs',{ method:'POST',version:draft.version,
+    body:{ conflict_ids:draft.findings.map(f=>f.id),allow_split_groups:true,max_changes:2,use_suggested_cells:true } }),202);
+  await worker({ batch:100 });
+  const handle = '/timetables/runs/'+run.id;
+  const repaired = expect(await api(coordinator,handle),200);
+  assert.equal(repaired.status,'complete');
+  assert.equal(repaired.result.hard_conflicts,0);
+  assert.equal(repaired.result.changed_meetings,2);
+  await solveTimetableAdapter({ job:{ object_id:run.id,organization_id:malwa.id },run:task=>inTenant(malwa,task) });
+  assert.equal((await inTenant(malwa,db=>one(db,'SELECT count(*)::int AS count FROM timetable_versions WHERE source_job=$1',[run.id]))).count,1);
+  const ready = '/timetables/'+repaired.result.timetable_id;
+  const checked = expect(await api(coordinator,ready),200);
+  assert.equal(checked.meetings.length,64);
+  assert.deepEqual(checked.comparison.teacher_loads.filter(t=>[kulkarni.id,rao.id].includes(t.teacher_id))
+    .map(t=>[t.before_hours,t.after_hours,t.limit_hours]).sort(),[[14,16,18],[16,18,18]]);
+  assert.deepEqual(checked.meetings.filter(m=>m.locked).map(m=>m.id).sort(),draft.meetings.filter(m=>m.locked).map(m=>m.id).sort());
+  assert.ok(checked.meetings.some(m=>m.group==='B1' && m.weekday===2 && m.start_minute===840 && m.teacher_id===kulkarni.id));
+  assert.ok(checked.meetings.some(m=>m.group==='B2' && m.weekday===3 && m.start_minute===600 && m.teacher_id===rao.id));
+  const stale = await api(coordinator,ready+'/submit',{ method:'POST',version:checked.version+1,body:{} });
+  expect(stale,409,'VERSION_CHANGED');
+  assert.equal(stale.body.error.fields.cells.length,64);
+  expect(await api(leena,ready+'/approve',{ method:'POST',version:checked.version+1,body:{} }),403);
+  const submitted = expect(await api(coordinator,ready+'/submit',{ method:'POST',version:checked.version,body:{} }),200);
+  const approved = expect(await api(registrar,ready+'/approve',{ method:'POST',version:submitted.version,body:{} }),200);
+  const publishedBefore = expect(await api(riya,'/timetables/mine'),200).items[0];
+  assert.equal(publishedBefore.number,2);
+  const pdfPath = '/timetables/mine/export?format=pdf&version_id='+publishedBefore.id;
+  assert.equal(expect(await api(riya,pdfPath),200).subarray(0,5).toString(),'%PDF-');
+  assert.match(expect(await api(riya,pdfPath.replace('format=pdf','format=ics')),200),/BEGIN:VCALENDAR/);
+  expect(await api(riya,pdfPath.replace(publishedBefore.id,repaired.result.timetable_id)),404);
+  const published = expect(await api(registrar,ready+'/publish',{ method:'POST',version:approved.version,body:{} }),200);
+  assert.equal(published.number,4);
+  const current = expect(await api(riya,'/timetables/mine'),200).items[0];
+  assert.equal(current.number,4);
+  assert.ok(current.meetings.some(m=>m.group==='B2'));
+  assert.ok(!current.meetings.some(m=>m.group==='B1'));
+  await worker({ batch:100 });
+  const evidence = await inTenant(malwa,db=>one(db,`SELECT
+    (SELECT count(*)::int FROM outbox WHERE event_type='timetable_published' AND object_id=$1
+      AND payload->'affected_student_ids' ? $2::text) AS publish_events,
+    (SELECT count(*)::int FROM timetable_notices WHERE timetable_id=$1 AND student_id=$2::uuid) AS notices`,
+  [published.id,enrolled.student_id]));
+  assert.deepEqual(evidence,{ publish_events:1,notices:1 });
 });
 
 test('a two-document offer is accepted and settled once through signed sandbox gateway recovery',async () => {
@@ -2023,4 +2136,99 @@ test('legacy roster replay reconciles source counts, balances and capacity under
   assert.equal(planning.ages.length,3);
   assert.equal(planning.forecast.holdout.length,4);
   assert.ok(planning.forecast.mae_paise>=0 && planning.forecast.baseline_mae_paise>=0);
+});
+
+
+test('Campus Desk enforces buffered booking, concurrent requests, private photos and bounded reopen',async()=>{
+  await pool.query('DELETE FROM campus.public_rate_limits');
+  const desk = await staff('campus-desk');
+  const requester = await staff('department');
+  const foreign = await staff('admissions','riverdale');
+  const campus = main.campus_id;
+  const rooms = expect(await api(requester,'/campus-operations/'+campus+'/rooms'),200).items;
+  const lab = rooms.find(r=>r.name==='Lab 2');
+  const seminar = rooms.find(r=>r.name==='Seminar Room');
+  const date = addDays(campusToday(),2);
+  const booking = (start,end,purpose)=>({ method:'POST',body:{room_id:seminar.id,
+    starts_at:date+'T'+start+':00+05:30',ends_at:date+'T'+end+':00+05:30',attendees:8,purpose } });
+  const [a,b] = await Promise.all([api(desk,'/room-bookings',booking('14:00','15:00','Campus toolkit orientation')),
+    api(requester,'/room-bookings',booking('14:00','15:00','Concurrent check for the same room'))]);
+  assert.deepEqual([a.status,b.status].sort(),[201,409]);
+  const collision=await api(requester,'/room-bookings',booking('15:00','16:00','Cleaning turnover coverage'));
+  expect(collision,409,'ROOM_UNAVAILABLE');
+  assert.equal(collision.body.error.fields.alternatives.length,2);
+  assert.match(collision.body.error.fields.alternatives[0].starts_at,/T09:45:00/);
+  const oversized=booking('16:00','17:00','Oversized attendee check');
+  oversized.body.attendees=11;
+  expect(await api(requester,'/room-bookings',oversized),422,'ROOM_FIT');
+  expect(await api(foreign,'/room-bookings?campus_id='+campus),404);
+  const report=expect(await api(requester,'/service-requests',{ method:'POST',body:{ room_id:lab.id,category:'electrical',
+    description:'There was a spark from switch during the laboratory check.' } }),201);
+  assert.equal(report.priority,'critical');
+  assert.match(report.emergency_contact,/221/);
+  const path='/service-requests/'+report.id;
+  expect(await api(foreign,path),404);
+  expect(await api(requester,path+'/photo',{ method:'POST',type:'image/png',bytes:Buffer.alloc(0) }),422,'INVALID_FILE');
+  const photo=Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+XlqoAAAAASUVORK5CYII=','base64');
+  expect(await api(requester,path+'/photo',{ method:'POST',type:'image/png',bytes:photo }),202);
+  await worker({ batch:100 });
+  assert.equal(expect(await api(desk,path),200).photo_status,'ready');
+  const member=expect(await api(desk,path+'/actions',{ method:'POST',version:report.version,
+    body:{ action:'assign',technician_id:desk.id } }),200);
+  const solved=expect(await api(desk,path+'/actions',{ method:'POST',version:member.version,
+    body:{ action:'resolved',reason:'Switch replaced and isolation check completed.' } }),200);
+  await inTenant(malwa,db=>db.query("UPDATE service_requests SET resolved_at=clock_timestamp()-interval '2 days' WHERE id=$1",[report.id]));
+  const reopened=expect(await api(requester,path+'/actions',{ method:'POST',version:solved.version,
+    body:{ action:'reopened',reason:'The same fault came back on the second day.' } }),200);
+  assert.equal(reopened.status,'reopened');
+  assert.deepEqual(expect(await api(requester,path),200).history.map(e=>e.action),['received','photo_received','assign','resolved','reopened']);
+});
+
+test('an incoming student with room to fit receives one notice for the existing publication',async()=>{
+  const actor = malwa.system_actor_id;
+  const handle = 'timetable-newcomer-'+randomUUID().slice(0,6);
+  const fixture = await inTenant(malwa,async db=>{
+    const section = await one(db,`SELECT s.* FROM sections s WHERE s.campus_id=$1 AND s.department_id=$2 AND s.name='Section C'`,
+      [main.campus_id,main.id]);
+    const user = await one(db,`INSERT INTO users
+      (organization_id,email,name,password_hash,status,created_by,updated_by)
+      SELECT organization_id,$1,'Synthetic student',password_hash,'active',$2,$2 FROM users
+      WHERE email='registrar@malwa.example' RETURNING id`,[handle+'@malwa.example',actor]);
+    await db.query(`INSERT INTO role_grants (organization_id,user_id,role,created_by,updated_by)
+      VALUES ($1,$2,'student',$3,$3)`,[malwa.id,user.id,actor]);
+    const student = await one(db,`INSERT INTO students (organization_id,user_id,student_no,created_by,updated_by)
+      VALUES ($1,$2,$3,$4,$4) RETURNING id`,[malwa.id,user.id,'TTC-'+randomUUID(),actor]);
+    const application = await one(db,`INSERT INTO applications
+      (organization_id,campus_id,department_id,programme_id,intake_id,owner_id,full_name,status,checklist,created_by,updated_by)
+      VALUES ($1,$2,$3,$4,$5,$6,'Synthetic student','enrolled',ARRAY['mark_sheet'],$7,$7) RETURNING id`,
+    [malwa.id,section.campus_id,section.department_id,section.programme_id,section.intake_id,user.id,actor]);
+    await db.query(`INSERT INTO admission_offers (organization_id,intake_id,application_id,section_id,reply_by,reason,decided_by)
+      VALUES ($1,$2,$3,$4,clock_timestamp()+interval '1 day','Synthetic valid schedule fixture',$5)`,
+    [malwa.id,section.intake_id,application.id,section.id,actor]);
+    await db.query(`INSERT INTO section_enrollments (organization_id,intake_id,section_id,student_id,application_id)
+      VALUES ($1,$2,$3,$4,$5)`,[malwa.id,section.intake_id,section.id,student.id,application.id]);
+    await db.query(`INSERT INTO student_campus_records
+      (organization_id,student_id,campus_id,department_id,created_by,updated_by) VALUES ($1,$2,$3,$4,$5,$5)`,
+    [malwa.id,student.id,section.campus_id,section.department_id,actor]);
+    const event = await publish(db,{ organizationId:malwa.id,actorId:actor,requestId:randomUUID() },
+      { ...section,office:'admissions' },'student_enrolled',application.id,'student_enrolled:'+application.id,{
+        payload:{ section_id:section.id,student_id:student.id } });
+    const before = await one(db,`SELECT v.id,v.number,(SELECT count(*)::int FROM timetable_versions WHERE term_id=v.term_id) AS versions
+      FROM timetable_versions v JOIN academic_terms t ON t.id=v.term_id WHERE v.status='published' AND t.name='DCA teaching term'`);
+    return { student,section,application,event,before };
+  });
+  await worker({ batch:100 });
+  const replay = { job:{ event_id:fixture.event.event_id,object_id:fixture.application.id },run:task=>inTenant(malwa,task) };
+  await consumeEnrollment(replay);
+  const newcomer = await staff(handle);
+  const schedule=expect(await api(newcomer,'/timetables/mine'),200).items[0];
+  assert.equal(schedule.id,fixture.before.id);
+  assert.ok(schedule.meetings.every(m=>m.section_id===fixture.section.id));
+  const evidence = await inTenant(malwa,db=>one(db,`SELECT
+    (SELECT count(*)::int FROM timetable_versions WHERE term_id=v.term_id) AS versions,
+    (SELECT count(*)::int FROM timetable_notices WHERE timetable_id=v.id AND student_id=$2 AND source='enrollment') AS notices,
+    (SELECT count(*)::int FROM outbox WHERE event_type='timetable_notice_ready' AND object_id=v.id
+      AND payload->'affected_student_ids' @> to_jsonb(ARRAY[$2::text])) AS events
+    FROM timetable_versions v WHERE v.id=$1`,[fixture.before.id,fixture.student.id]));
+  assert.deepEqual(evidence,{ versions:fixture.before.versions,notices:1,events:1 });
 });

@@ -1,3 +1,4 @@
+import { escalateCampusRequests } from './campus-calendar.js';
 import { expireDueAdmissions } from './admission-status.js';
 import { audit } from './audit.js';
 import { one, transaction } from './db.js';
@@ -13,7 +14,7 @@ const policies = {
   accounting_journal: { delays: [], recovery: 'Confirm the journal number with Accounts before replaying the exchange.' },
   legacy_exchange: { delays: [15,60], recovery: 'Review the source rows with Accounts before replaying the exchange.' }
 };
-const builtIn = { gateway_refund:'payment_gateway', 'file.store': 'storage', 'file.delete': 'storage', 'record.approved': 'internal', 'record.corrected': 'internal', first_instalment_paid:'internal', student_enrolled:'internal' };
+const builtIn = { gateway_refund:'payment_gateway', 'file.store': 'storage', 'file.delete': 'storage', 'record.approved': 'internal', 'record.corrected': 'internal', first_instalment_paid:'internal', student_enrolled:'internal', allocation_approved:'internal', timetable_solve:'internal', timetable_published:'internal', timetable_notice_ready:'internal' };
 const terminalCodes = new Set(['FILE_REJECTED', 'FILE_UNAVAILABLE', 'ADAPTER_UNCONFIGURED', 'MANUAL_REVIEW', 'BANK_SCOPE_CHANGED']);
 
 export class AdapterFailure extends Error {
@@ -147,6 +148,10 @@ async function finish(db, ctx, job, error) {
   await db.query(`UPDATE jobs SET status=$2,last_error=$3,available_at=clock_timestamp()+($4*interval '1 second'),
     lease_token=NULL,lease_until=NULL,version=version+1,updated_at=clock_timestamp(),updated_by=$5 WHERE id=$1`,
   [job.id,status,code,retry ? (policy.delays[job.attempts - 1] ?? 60) : 0,ctx.actorId]);
+  if (job.event_type === 'timetable_solve' && error && !retry) {
+    await db.query("UPDATE timetable_runs SET status='failed' WHERE id=$1 AND status IN ('queued','running','stopping')",
+      [job.object_id]);
+  }
   if (job.event_type === 'file.store' && !retry) {
     await db.query(`UPDATE private_files SET status=$2,version=version+1,updated_at=clock_timestamp(),updated_by=$3
       WHERE id=$1 AND status='pending'`, [job.object_id,error ? 'failed' : 'ready',ctx.actorId]);
@@ -208,6 +213,7 @@ export function makeWorker({ pool, adapters, report = () => {} }) {
       const lastExpiry = lastAdmissionsExpiry.get(tenant.id) ?? 0;
       if (Date.now()-lastExpiry >= 5*60*1000) {
         await expireDueAdmissions(run,ctx);
+        await escalateCampusRequests(run,ctx);
         lastAdmissionsExpiry.set(tenant.id,Date.now());
       }
       for (let index = 0; index < batch; index++) {

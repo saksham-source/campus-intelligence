@@ -35,9 +35,17 @@ const masters = {
     .refine(row => row.checklist.includes('mark_sheet'), { path:['checklist'] }),
   parent: ['programmes','programme_id'] },
   sections: { schema: z.strictObject({ intake_id: uuid, name: label, capacity }), parent: ['intakes','intake_id'] },
-  rooms: { schema: z.strictObject({ campus_id: uuid, name: label, kind: z.enum(['classroom','lab']), capacity }),
+  rooms: { schema: z.strictObject({ campus_id: uuid, name: label, kind: z.enum(['classroom','lab','hall']), capacity,
+    equipment:z.array(label).max(30).optional(),location:label.optional(),active:z.boolean().optional(),bookable:z.boolean().optional() }),
     parent: ['campuses','campus_id'] },
-  courses: { schema: z.strictObject({ programme_id: uuid, name: label, code }), parent: ['programmes','programme_id'] }
+  courses: { schema: z.strictObject({ programme_id: uuid, name: label, code,
+    meeting_minutes:z.number().int().min(1).max(720).optional(),weekly_minutes:z.number().int().min(1).max(2400).optional(),
+    room_kind:z.enum(['classroom','lab','hall']).optional(),equipment:z.array(label).max(30).optional()
+  }).refine(value=>{
+    const duration=value.meeting_minutes ?? 60;
+    const weekly=value.weekly_minutes ?? 60;
+    return weekly>=duration && weekly%duration===0;
+  },{ path:['weekly_minutes'] }), parent: ['programmes','programme_id'] }
 };
 
 const categoryCode = z.string().regex(/^[A-Za-z0-9_-]{1,30}$/);

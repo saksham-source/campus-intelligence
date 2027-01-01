@@ -151,18 +151,18 @@ export function checkedUpload(req) {
   return { media, fingerprint: digest(req.body) };
 }
 
-export async function queueFile(db, ctx, scope, settings, bytes, { media, fingerprint }, { recordId, applicationId }) {
+export async function queueFile(db, ctx, scope, settings, bytes, { media, fingerprint }, { recordId, applicationId, serviceRequestId }) {
   const key = ctx.organizationId.replaceAll('-', '') + '/' + randomBytes(32).toString('hex');
   const file = await one(db, `INSERT INTO private_files
-    (organization_id,record_id,application_id,object_key,content_type,sha256,created_by,updated_by)
-    VALUES ($1,$2,$3,$4,$5,$6,$7,$7) RETURNING id,status,content_type,version`,
-  [ctx.organizationId,recordId ?? null,applicationId ?? null,key,media,fingerprint,ctx.actorId]);
+    (organization_id,record_id,application_id,object_key,content_type,sha256,created_by,updated_by,service_request_id)
+    VALUES ($1,$2,$3,$4,$5,$6,$7,$7,$8) RETURNING id,status,content_type,version`,
+  [ctx.organizationId,recordId ?? null,applicationId ?? null,key,media,fingerprint,ctx.actorId,serviceRequestId ?? null]);
   const envelope = seal(settings, bytes, fieldAAD(ctx.organizationId, file.id, 'file_bytes'));
   await db.query('INSERT INTO file_staging (organization_id,file_id,encrypted_bytes) VALUES ($1,$2,$3)',
     [ctx.organizationId,file.id,Buffer.from(JSON.stringify(envelope))]);
   const job = await publish(db, ctx, scope, 'file.store', file.id, 'file.store:' + file.id, { dispatch: true });
   await audit(db, ctx, 'file.staged', 'private_file', file.id,
-    { changes: { ...(recordId ? { record_id: recordId } : { application_id: applicationId }), job_id: job.job_id } });
+    { changes: { ...(recordId ? { record_id: recordId } : serviceRequestId ? { service_request_id: serviceRequestId } : { application_id: applicationId }), job_id: job.job_id } });
   return { file, job_id: job.job_id };
 }
 

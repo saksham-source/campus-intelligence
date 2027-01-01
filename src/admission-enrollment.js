@@ -1,3 +1,4 @@
+import { lockAcademics } from './academic-load.js';
 import { audit } from './audit.js';
 import { flagFinance } from './admission-status.js';
 import { one } from './db.js';
@@ -71,6 +72,7 @@ export async function completeAdmissionPayment(db, ctx, app) {
     return { status:'finance_review' };
   }
 
+  await lockAcademics(db,ctx.organizationId);
   await db.query('SELECT id FROM sections WHERE id=$1 FOR UPDATE',[hold.section_id]);
   // Serialize enrollment through two applications owned by the same person.
   await db.query("SELECT pg_advisory_xact_lock(hashtextextended('admission-enrollment:'||$1::text,0))",[app.owner_id]);

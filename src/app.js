@@ -1,3 +1,6 @@
+import { campusOperationsRoutes } from './campus-operations.js';
+import { timetableRoutes } from './timetable-routes.js';
+import { workloadRoutes } from './workload-routes.js';
 import { financePlanningRoutes } from './finance-planning.js';
 import { legacyExchangeRoutes } from './legacy-exchange.js';
 import { paymentGatewayRoutes, paymentWebhook } from './payment-gateway.js';
@@ -120,6 +123,9 @@ export function createApp({ pool, settings, storage, report = () => {}, register
   financePlanningRoutes(api, secure);
   legacyExchangeRoutes(api, secure, settings, scanBankStatement);
   enrollmentWorkspaceRoutes(api, secure, settings);
+  workloadRoutes(api, secure);
+  timetableRoutes(api, secure);
+  campusOperationsRoutes(api, secure, { settings,storage,rawFiles });
   financeCorrectionRoutes(api, secure, settings);
   bankRoutes(api, secure, settings, rawFiles, scanBankStatement, bankReceiptDate);
   documentRoutes(api, secure, settings, storage, rawFiles);

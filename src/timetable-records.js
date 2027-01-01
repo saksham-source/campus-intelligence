@@ -1,0 +1,243 @@
+import { reconcileBookingRisks } from './campus-calendar.js';
+import { audit } from './audit.js';
+import { one } from './db.js';
+import { missing, Problem } from './errors.js';
+import { publish } from './jobs.js';
+import { academicTerm, campusToday, hours, loadAcademicInput, lockAcademics, workloadTotals } from './academic-load.js';
+import { checkTimetable, occupiedTimes, splitAssignments } from './timetable-checker.js';
+import { compareMeetings, solveTimetable } from './timetable-solver.js';
+
+export async function timetableRow(db,id) {
+  const row = await one(db,'SELECT * FROM timetable_versions WHERE id=$1',[id]);
+  if (!row) throw missing('timetable',id);
+  return row;
+}
+
+export const currentPublication = (db,termId,departmentId) => one(db,`SELECT * FROM timetable_versions
+  WHERE term_id=$1 AND department_id=$2 AND status='published'`,[termId,departmentId]);
+
+export async function insertDraft(db,scope,term,meetings,{ unplaced=[],baseId=null,jobId=null }={}) {
+  return one(db,`INSERT INTO timetable_versions
+    (organization_id,campus_id,department_id,term_id,number,status,meetings,unplaced,base_id,source_job)
+    SELECT $1,$2,$3,$4,coalesce(max(number),0)+1,'draft',$5,$6,$7,$8 FROM timetable_versions
+    WHERE term_id=$4 AND department_id=$3 RETURNING *`,[term.organization_id,term.campus_id,scope.department_id,
+    term.id,JSON.stringify(meetings),JSON.stringify(unplaced),baseId,jobId]);
+}
+
+export function publicVersion(row) {
+  const { id,term_id,department_id,number,version,status,base_id,published_at } = row;
+  return { id,term_id,department_id,number,version,status,base_id,published_at };
+}
+
+export function displayMeetings(input,meetings) {
+  const offerings = new Map(input.offerings.map(o=>[o.id,o]));
+  const teachers = new Map(input.teachers.map(t=>[t.teacher_id,t.name]));
+  const rooms = new Map(input.rooms.map(r=>[r.id,r.name]));
+  return meetings.map(m=>{
+    const o = offerings.get(m.offering_id);
+    return { ...m,course:o?.course ?? 'Unknown course',section:o?.section ?? 'Unknown section',section_id:o?.section_id,
+      group:o?.group_name,group_id:o?.group_id,students:o?.size,teacher:teachers.get(m.teacher_id) ?? 'Unknown teacher',
+      room:rooms.get(m.room_id) ?? 'Unavailable room' };
+  });
+}
+
+export function versionDetail(input,row,base) {
+  const meetings = row.published_view?.meetings ?? displayMeetings(input,row.meetings);
+  const before = base?.published_view?.meetings ?? displayMeetings(input,base?.meetings ?? []);
+  const diff = compareMeetings(before,meetings);
+  const beforeLoads = workloadTotals(input,{ departmentId:row.department_id,meetings:base?.meetings ?? [],
+    assignments:splitAssignments(input,base?.meetings ?? []) });
+  const afterLoads = workloadTotals(input,{ departmentId:row.department_id,meetings:row.meetings,
+    assignments:splitAssignments(input,row.meetings) });
+  const affected = new Set(diff.flatMap(d=>[d.before?.teacher_id,d.after?.teacher_id]).filter(Boolean));
+  const teacher_loads = [...afterLoads.values()].filter(t=>affected.has(t.teacher_id)).map(t=>({
+    name:t.name,teacher_id:t.teacher_id,before_hours:hours(beforeLoads.get(t.teacher_id)?.total ?? 0),
+    after_hours:hours(t.total),limit_hours:hours(t.limit),overload:t.overload
+  }));
+  return { ...publicVersion(row),meetings,unplaced:row.unplaced,slots:row.published_view?.slots ?? input.slots,
+    comparison:{ base_number:base?.number ?? null,changed:diff.filter(d=>d.after).length,removed:diff.filter(d=>!d.after).length,
+      total:meetings.length,diff,teacher_loads } };
+}
+
+export async function storeFindings(db,row,findings,{ sectionId }={}) {
+  const old = (await db.query('SELECT finding_id,finding FROM timetable_findings WHERE timetable_id=$1 AND resolved_at IS NULL',[row.id])).rows;
+  const incoming = new Set(findings.map(f=>f.id));
+  const stale = old.filter(f=>!incoming.has(f.finding_id) && (!sectionId || f.finding.section_id===sectionId));
+  if (stale.length) await db.query(`UPDATE timetable_findings SET resolved_at=clock_timestamp()
+    WHERE timetable_id=$1 AND finding_id=ANY($2::text[])`,[row.id,stale.map(f=>f.finding_id)]);
+  if (findings.length) {
+    await db.query(`INSERT INTO timetable_findings (organization_id,timetable_id,finding_id,finding)
+      SELECT $1,$2,f->>'id',f FROM jsonb_array_elements($3::jsonb) AS f
+      ON CONFLICT (organization_id,timetable_id,finding_id) DO UPDATE SET finding=excluded.finding,resolved_at=NULL`,
+    [row.organization_id,row.id,JSON.stringify(findings.map(f=>sectionId ? { ...f,section_id:sectionId } : f))]);
+  }
+}
+
+export function failure(fields) {
+  return new Problem(422,'TIMETABLE_CONFLICT','Resolve the timetable findings before continuing.',{ fields });
+}
+
+export async function publishVersion(db,ctx,row,input,previous) {
+  const findings = checkTimetable(input,row.meetings,{ departmentId:row.department_id,complete:true });
+  if (findings.length || row.unplaced.length || !row.meetings.length) {
+    throw failure({ conflicts:findings,unplaced:row.unplaced.length });
+  }
+  if (previous && row.base_id!==previous.id) throw new Problem(409,'PUBLICATION_CHANGED','Compare with the latest publication first.');
+  const offerings = new Map(input.offerings.map(o=>[o.id,o]));
+  const groupBySection = Map.groupBy(input.groups,g=>g.section_id);
+  const occupancy = [];
+  for (const m of row.meetings) {
+    const o = offerings.get(m.offering_id);
+    const resources = [['teacher',m.teacher_id],['room',m.room_id]];
+    if (o.group_id) resources.push(['group',o.group_id]);
+    else resources.push(['section',o.section_id],...(groupBySection.get(o.section_id) ?? []).map(g=>['group',g.id]));
+    for (const s of occupiedTimes(input.slots,m)) {
+      for (const [resource_kind,resource_id] of resources) occupancy.push({
+        weekday:s.weekday,start_minute:s.start_minute,resource_kind,resource_id
+      });
+    }
+  }
+  await db.query(`INSERT INTO timetable_occupied_slots
+    (organization_id,timetable_id,weekday,start_minute,resource_kind,resource_id)
+    SELECT $1,$2,x.weekday,x.start_minute,x.resource_kind,x.resource_id
+    FROM jsonb_to_recordset($3::jsonb) AS x(weekday int,start_minute int,resource_kind text,resource_id uuid)`,
+  [ctx.organizationId,row.id,JSON.stringify(occupancy)]);
+  if (previous) await db.query("UPDATE timetable_versions SET status='superseded',version=version+1 WHERE id=$1",[previous.id]);
+  await reconcileBookingRisks(db,ctx,row,input.term);
+  const snapshot = { meetings:displayMeetings(input,row.meetings),slots:input.slots };
+  const saved = await one(db,`UPDATE timetable_versions SET status='published',version=version+1,
+    published_at=clock_timestamp(),published_view=$2 WHERE id=$1 RETURNING *`,[row.id,snapshot]);
+  const diff = compareMeetings(previous?.meetings ?? [],row.meetings);
+  const meetings = diff.flatMap(d=>[d.before,d.after].filter(Boolean));
+  const affectedTeachers = [...new Set(meetings.map(m=>m.teacher_id))];
+  const affectedSections = new Set();
+  const affectedGroups = new Set();
+  for (const m of meetings) {
+    const o = offerings.get(m.offering_id);
+    if (o?.group_id) affectedGroups.add(o.group_id);
+    else if (o) affectedSections.add(o.section_id);
+  }
+  const affectedStudents = [...new Set(input.roster.filter(r=>affectedSections.has(r.section_id) || affectedGroups.has(r.group_id)).map(r=>r.student_id))];
+  await db.query(`INSERT INTO timetable_notices (organization_id,timetable_id,student_id,source)
+    SELECT $1,$2,id,'publication' FROM unnest($3::uuid[]) AS id ON CONFLICT DO NOTHING`,
+  [ctx.organizationId,row.id,affectedStudents]);
+  await publish(db,ctx,{ ...row,office:'timetable' },'timetable_published',row.id,'timetable_published:'+row.id,{
+    payload:{ version_id:row.id,affected_student_ids:affectedStudents,affected_teacher_ids:affectedTeachers } });
+  await audit(db,ctx,'timetable.published','timetable',row.id,{ changes:{ number:row.number,
+    affected_students:affectedStudents.length,affected_teachers:affectedTeachers.length } });
+  return { ...publicVersion(saved),affected_students:affectedStudents.length,affected_teachers:affectedTeachers.length };
+}
+
+export async function solveTimetableAdapter({ job,run }) {
+  const task = await run(async db=>{
+    const task = await one(db,`UPDATE timetable_runs SET status=CASE WHEN status='stopping' THEN 'stopped' ELSE 'running' END
+      WHERE id=$1 AND status IN ('queued','running','stopping') RETURNING *`,[job.object_id]);
+    return task?.status==='running' ? task : null;
+  });
+  if (!task) return;
+  const checkpoint = (placed,total) => run(async db=>{
+    const row = await one(db,`UPDATE timetable_runs SET progress=greatest(progress,$2),total=$3
+      WHERE id=$1 RETURNING status`,[task.id,placed,total]);
+    return row?.status!=='running';
+  });
+  const comparison = [];
+  const maximum = task.options.compare ? 27000 : 58000;
+  let result = await solveTimetable(task.input,task.options,{ checkpoint,timeoutMs:maximum });
+  const metric = (name,run)=>({ engine:name,hard_conflicts:run.hard.length,unplaced:run.unplaced.length,
+    penalty:run.penalty,changed_meetings:run.changed_meetings,runtime_ms:run.runtime_ms,bounded:run.bounded });
+  if (task.options.compare) {
+    comparison.push(metric(task.options.engine,result));
+    if (!result.stopped) {
+      const second = task.options.engine==='starter' ? 'preference' : 'starter';
+      result = await solveTimetable(task.input,{ ...task.options,engine:second },{ checkpoint,timeoutMs:maximum });
+      comparison.push(metric(second,result));
+    }
+  }
+  await run(async db=>{
+    await lockAcademics(db,task.organization_id);
+    const current = await one(db,'SELECT status FROM timetable_runs WHERE id=$1 FOR UPDATE',[task.id]);
+    if (!['running','stopping'].includes(current?.status)) return;
+    const original = await timetableRow(db,task.timetable_id);
+    const term = await academicTerm(db,original.term_id);
+    const incomplete = result.unplaced.length>0 || result.hard.length>0;
+    const stopped = result.stopped || current.status==='stopping';
+    const stale = original.version!==task.options.sourceVersion || term.input_revision!==task.input.term.input_revision;
+    const saved = !task.options.compare && (result.meetings.length || result.unplaced.length)
+      ? await insertDraft(db,original,term,result.meetings,{ unplaced:result.unplaced,baseId:original.base_id ??
+        (original.status==='published' ? original.id : null),jobId:task.id }) : null;
+    if (saved) await storeFindings(db,saved,result.hard);
+    await db.query(`UPDATE timetable_runs SET status=$2,progress=$3,result=$4 WHERE id=$1`,
+    [task.id,stopped?'stopped':incomplete?'partial':'complete',result.meetings.length,
+      { timetable_id:saved?.id ?? null,hard_conflicts:result.hard.length,unplaced:result.unplaced.length,
+        penalty:result.penalty,changed_meetings:result.changed_meetings,runtime_ms:result.runtime_ms,bounded:result.bounded,
+        stale_inputs:stale,comparison }]);
+  });
+}
+
+export async function consumeAllocation({ job,run }) {
+  await run(async db=>{
+    await lockAcademics(db,job.organization_id);
+    const event = await one(db,'SELECT payload FROM outbox WHERE id=$1',[job.event_id]);
+    if (!event?.payload?.term_id) return;
+    const term = await academicTerm(db,event.payload.term_id);
+    const input = await loadAcademicInput(db,term);
+    const scope = await one(db,'SELECT department_id FROM academic_offerings WHERE id=$1',[event.payload.offering_id]);
+    if (!scope) return;
+    const latest = await one(db,`SELECT * FROM timetable_versions WHERE term_id=$1 AND department_id=$2 AND status='draft'
+      ORDER BY number DESC LIMIT 1`,[term.id,scope.department_id]);
+    if (latest) await storeFindings(db,latest,checkTimetable(input,latest.meetings,{ departmentId:scope.department_id }));
+  });
+}
+
+export async function consumeEnrollment({ job,run }) {
+  await run(async db=>{
+    const event = await one(db,'SELECT payload,actor_id,request_id FROM outbox WHERE id=$1',[job.event_id]);
+    const { section_id,student_id } = event?.payload ?? {};
+    if (!section_id || !student_id) return;
+    const section = await one(db,'SELECT * FROM sections WHERE id=$1',[section_id]);
+    if (!section) return;
+    await lockAcademics(db,section.organization_id);
+    const scope = { ...section,office:'timetable' };
+    const ctx = { organizationId:section.organization_id,actorId:event.actor_id,requestId:event.request_id };
+    const active = await one(db,`SELECT t.* FROM academic_terms t JOIN timetable_versions v ON v.term_id=t.id
+      WHERE v.status='published' AND v.department_id=$1 AND t.ends_on >= $3
+      AND EXISTS (SELECT FROM academic_offerings o WHERE o.term_id=t.id AND o.section_id=$2)
+      ORDER BY t.starts_on LIMIT 1`,[section.department_id,section_id,campusToday()]);
+    if (!active) return;
+    const inserted = await one(db,`INSERT INTO timetable_enrollment_receipts (organization_id,source_event_id) VALUES ($1,$2)
+      ON CONFLICT DO NOTHING RETURNING source_event_id`,[section.organization_id,job.event_id]);
+    if (!inserted) return;
+    const previous = await currentPublication(db,active.id,section.department_id);
+    const existingGroup = await one(db,`SELECT group_id FROM academic_group_members WHERE term_id=$1 AND section_id=$2 AND student_id=$3`,
+      [active.id,section_id,student_id]);
+    if (!existingGroup) {
+      const groups = (await db.query(`SELECT g.id,count(m.student_id)::int AS count FROM academic_groups g
+        LEFT JOIN academic_group_members m ON m.group_id=g.id WHERE g.term_id=$1 AND g.section_id=$2
+        GROUP BY g.id,g.name ORDER BY count,g.name DESC`,[active.id,section_id])).rows;
+      if (groups.length) await db.query(`INSERT INTO academic_group_members (organization_id,term_id,section_id,group_id,student_id)
+        VALUES ($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING`,[section.organization_id,active.id,section_id,groups[0].id,student_id]);
+    }
+    const term = await one(db,'UPDATE academic_terms SET input_revision=input_revision+1 WHERE id=$1 RETURNING *',[active.id]);
+    const input = await loadAcademicInput(db,term);
+    const live = checkTimetable(input,previous.meetings,{ departmentId:section.department_id,sectionId:section_id });
+    await storeFindings(db,previous,live,{ sectionId:section_id });
+    const draft = await one(db,`SELECT * FROM timetable_versions WHERE term_id=$1 AND department_id=$2 AND status='draft'
+      ORDER BY number DESC LIMIT 1`,[term.id,section.department_id]);
+    if (live.length || draft) {
+      const row = draft ?? await insertDraft(db,scope,term,previous.meetings,{ baseId:previous.id });
+      const findings = checkTimetable(input,row.meetings,{ departmentId:section.department_id,sectionId:section_id });
+      await storeFindings(db,row,findings,{ sectionId:section_id });
+    }
+    const eligible = !live.length && previous.meetings.some(m=>input.offerings.some(o=>o.id===m.offering_id && o.section_id===section_id));
+    if (eligible) {
+      await db.query(`INSERT INTO timetable_notices (organization_id,timetable_id,student_id,source)
+        VALUES ($1,$2,$3,'enrollment') ON CONFLICT DO NOTHING`,[section.organization_id,previous.id,student_id]);
+      await publish(db,ctx,scope,'timetable_notice_ready',previous.id,'timetable_notice_ready:'+previous.id+':'+student_id,
+        { payload:{ version_id:previous.id,affected_student_ids:[student_id] } });
+    }
+    if (live.length || eligible) await db.query(`INSERT INTO enrollment_timetable_findings
+      (organization_id,application_id,outcome,finding,recorded_by) VALUES ($1,$2,$3,$4,$5)`,
+    [section.organization_id,job.object_id,live.length?'conflict':'clear',live.length ? live.map(f=>f.message).join(' ').slice(0,500) :
+      'The current publication fits the updated section roster.',event.actor_id]);
+  });
+}

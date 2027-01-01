@@ -1,3 +1,5 @@
+import { academicsUI } from './academics.js';
+import { campusOperationsUI } from './campus-operations.js';
 import { applicantLanguage,applicantText } from './applicant-language.js';
 import { admissionsUI } from './admissions.js';
 import { bankUI } from './bank-reconciliation.js';
@@ -15,6 +17,8 @@ const labels = {
   admissions: 'Admissions', accounts: 'Accounts', 'fee-ledger': 'Fee ledger', 'bank-reconciliation':'Bank reconciliation', approvals: 'Approvals', jobs: 'Jobs and alerts',
   collection:'Collections', 'accounting-journals':'Accounting journals', 'legacy-imports':'Legacy imports', 'payment-checkout':'Payment checkout', 'finance-approvals':'Finance approvals',
   'student-record':'Student record','timetable-handoffs':'Timetable handoffs',
+  'timetable-studio':'Timetable studio','my-timetable':'My timetable',workload:'Workload',
+  'department-dashboard':'Department dashboard','room-bookings':'Room bookings','service-requests':'Service requests',
   users: 'Users', audit: 'History', overview: 'Overview', administration: 'Administration',
   enquiries: 'Enquiries', applications: 'Applications', 'my-applications': 'My applications',
   masters: 'Programmes', fees:'Fee structures', rules: 'Rules', reports: 'Campus reports', retention: 'Records retention'
@@ -29,12 +33,16 @@ const navGroups = [
   ['Workspace', ['overview','my-applications']],
   ['Admissions', ['enquiries','applications','admissions','reports']],
   ['Finance', ['fee-ledger','bank-reconciliation','collection','finance-approvals','accounting-journals','legacy-imports','accounts']],
-  ['Operations', ['timetable-handoffs','approvals','jobs','administration','rules','fees','audit','retention']]
+  ['Academic operations', ['timetable-studio','workload','department-dashboard','my-timetable','timetable-handoffs']],
+  ['Campus Desk', ['room-bookings','service-requests']],
+  ['Operations', ['approvals','jobs','administration','rules','fees','audit','retention']]
 ];
 const navIcons = {
   overview:'overview','my-applications':'applications',enquiries:'enquiries',applications:'applications',
   admissions:'admissions',reports:'reports','fee-ledger':'ledger','bank-reconciliation':'bank',accounts:'accounts',
   collection:'reports','accounting-journals':'ledger','finance-approvals':'approvals','legacy-imports':'history','timetable-handoffs':'applications',
+  'timetable-studio':'jobs','my-timetable':'jobs',workload:'accounts','department-dashboard':'reports',
+  'room-bookings':'overview','service-requests':'applications',
   approvals:'approvals',jobs:'jobs',administration:'settings',rules:'settings',fees:'ledger',audit:'history',retention:'retention'
 };
 const menu = $('#workspace-menu');
@@ -89,7 +97,7 @@ async function api(path, { method = 'GET', data, bytes, version, key, challenge 
     throw error;
   }
   if (response.status === 204) return;
-  if (/^(text\/csv|image\/|application\/pdf)/.test(response.headers.get('Content-Type') ?? '')) return response.blob();
+  if (/^(text\/csv|text\/calendar|image\/|application\/pdf)/.test(response.headers.get('Content-Type') ?? '')) return response.blob();
   return response.json();
 }
 
@@ -602,6 +610,9 @@ const loadBank = bankUI({ element,api,action,notice,field,select,submitButton,su
 const loadFeeLedger = feeLedgerUI({ element,api,action,notice,field,select,submitButton,submitForm,panel,empty,state,
   appendPages,navigate,versionOptions,currentUser:() => app.user,adjustmentControl:financeScreens.adjustmentControl });
 
+const academicScreens = academicsUI({ element,api,notice,has,field,select,action,submitForm,submitButton,panel,empty,state,date });
+const operationsScreens = campusOperationsUI({ element,api,notice,has,field,select,action,submitForm,submitButton,panel,empty,state,date });
+
 const adminTabs = ['users','masters','fees','rules','audit'];
 function adminLayout(tab,content) {
   const nav = element('nav',{ class:'section-tabs','aria-label':'Administration tabs' },adminTabs.map(name => {
@@ -625,6 +636,11 @@ function possibleTabs() {
     has('admissions.read') && 'admissions', (has('accounts.read') || has('fees.own.read') || has('fees.linked.read')) && 'fee-ledger', (has('payments.candidates') || has('audit.read')) && 'bank-reconciliation', has('accounts.read') && 'accounts',
     has('reports.collection.aggregate') && 'collection',has('accounting_journal.export') && 'accounting-journals',
     has('accounts.read') && 'finance-approvals',has('legacy_exchange.import') && 'legacy-imports',has('timetable.draft') && 'timetable-handoffs',
+    has('timetable.check') && 'timetable-studio',has('assignments.manage') && 'workload',
+    (has('assignments.manage') || has('workload.summary')) && 'department-dashboard',
+    (has('timetable.teacher.read') || has('timetable.student.read')) && 'my-timetable',
+    (has('bookings.request') || has('bookings.approve')) && 'room-bookings',
+    (has('service_requests.create') || has('service_requests.assign')) && 'service-requests',
     (has('admissions.approve') || has('accounts.approve')) && 'approvals',
     (has('system.jobs') || has('admissions.jobs') || has('accounts.jobs')) && 'jobs',
     has('admissions.history') && !has('users.manage') && 'audit'
@@ -650,7 +666,7 @@ async function navigate(tab, record = null, focus = false) {
   try {
     const loaders = { approvals:loadApprovals,jobs:loadJobs,users:loadUsers,audit:loadAudit,'fee-ledger':loadFeeLedger.load,'payment-checkout':loadFeeLedger.checkout,'legacy-imports':financeScreens.legacyImports,'bank-reconciliation':loadBank,
       collection:financeScreens.collection,'finance-approvals':financeScreens.approvals,'accounting-journals':financeScreens.journals,
-      'student-record':enrollmentScreens.student,'timetable-handoffs':enrollmentScreens.handoffs,...admissionsScreens };
+      'student-record':enrollmentScreens.student,'timetable-handoffs':enrollmentScreens.handoffs,...admissionsScreens,...academicScreens,...operationsScreens };
     const content = tab==='overview' && !has('overview.read')
       ? panel('Your access',empty('Your current roles have no office work in this workspace.'))
       : ['admissions','accounts'].includes(tab) ? await (record ? loadRecord(tab,record) : loadOffice(tab)) : await loaders[activeTab](record);

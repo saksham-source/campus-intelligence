@@ -15,7 +15,7 @@ export const roles = Object.freeze(Object.fromEntries(Object.entries({
   registrar: ['overview.read', 'structure.read', 'admissions.read', 'admissions.files', 'admissions.approve', 'admissions.export',
     'admissions.jobs', 'admissions.history', 'admissions.guardian_contact', 'applications.review', 'applications.reject',
     'retention.read', 'retention.manage', 'rules.approve', 'offers.decide', 'documents.review',
-    'timetable.check', 'timetable.approve', 'timetable.publish', 'policies.approve',
+    'timetable.check', 'timetable.approve', 'timetable.publish', 'policies.approve', 'workload.summary',
     'reports.admissions.aggregate', 'reports.student_campuses', 'reports.collection.aggregate', 'reports.collection.history', ...services],
   accounts: ['structure.read', 'accounts.read', 'accounts.write', 'accounts.files', 'accounts.jobs',
     'accounts.guardian_contact', 'accounts.history', 'admissions.finance_review', 'fee_plans.manage', 'bank_statements.import', 'payments.candidates',
