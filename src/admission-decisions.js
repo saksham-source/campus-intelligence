@@ -1,3 +1,4 @@
+import { enrollmentState } from './admission-enrollment.js';
 import { z } from 'zod';
 import { ageOn } from './admissions-fields.js';
 import { audit } from './audit.js';
@@ -116,7 +117,7 @@ export async function decisionView(db, ctx, settings, app, intake, own, docs) {
   const enrollment = app.status === 'enrolled' ? await one(db,`SELECT s.student_no FROM section_enrollments e
     JOIN students s ON s.id=e.student_id WHERE e.application_id=$1`,[app.id]) : null;
   const result = { blocking_documents,eligibility,eligibility_issue,recommended:Boolean(app.recommended_by),
-    offer,waiting_list:waiting,enrollment,documents_due_on:intake.documents_due_on,submission_due_on:intake.closes_on,
+    offer,waiting_list:waiting,enrollment,enrollment_state:await enrollmentState(db,app),documents_due_on:intake.documents_due_on,submission_due_on:intake.closes_on,
     deadline_passed:withdrawable.includes(app.status) && Boolean(await expiryFor(db,app.id)) };
   if (!staff) return result;
   if (active && allows(ctx,'offers.recommend',app)) {

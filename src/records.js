@@ -94,7 +94,7 @@ function csv(rows) {
   )).join(',')).join('\r\n') + '\r\n';
 }
 
-export function recordRoutes(router, secure, settings) {
+export function recordRoutes(router, secure, settings, paymentApproval) {
   router.get('/structure', secure(async (db, ctx) => {
     const scopes = requirePermissionScopes(ctx, 'structure.read', 'structure');
     return { departments: (await db.query(`SELECT d.id,d.name,d.campus_id,c.name AS campus FROM departments d
@@ -277,6 +277,21 @@ export function recordRoutes(router, secure, settings) {
         coalesce(a.full_name,a.application_no),'admissions',a.campus_id,a.department_id
       FROM applications a WHERE a.offer_approver_id=$1 AND a.status IN ('eligible','not_eligible')
         AND a.anonymized_at IS NULL AND ($2::uuid IS NULL OR a.id>$2) AND ${scopeSQL('a',3)}
+      UNION ALL
+      SELECT approval.id,coalesce(f.id,approval.bank_payment_id),approval.kind,approval.status,
+        approval.version,approval.created_at,approval.request_reason,
+        CASE WHEN approval.bank_payment_id IS NOT NULL THEN 'bank_payment' ELSE 'fee_receipt' END,
+        coalesce(f.receipt_no,'Bank payment') || ' reversal','accounts',
+        coalesce(app.campus_id,bank_account.campus_id),coalesce(app.department_id,bank_account.department_id)
+      FROM approvals approval
+      LEFT JOIN fee_payments p ON p.id=approval.fee_payment_id
+      LEFT JOIN fee_records f ON f.payment_id=p.id LEFT JOIN applications app ON app.id=p.application_id
+      LEFT JOIN bank_payments bank ON bank.id=approval.bank_payment_id
+      LEFT JOIN bank_accounts bank_account ON bank_account.id=bank.account_id
+      CROSS JOIN LATERAL (SELECT coalesce(app.campus_id,bank_account.campus_id) AS campus_id,
+        coalesce(app.department_id,bank_account.department_id) AS department_id) finance
+      WHERE approval.kind='payment_reversal' AND approval.approver_id=$1
+        AND approval.status='pending' AND ($2::uuid IS NULL OR approval.id>$2) AND ${scopeSQL('finance',4)}
       ORDER BY id LIMIT $5`, [ctx.actorId, cursor ?? null, admissions, accounts, limit + 1])).rows;
     await audit(db, ctx, 'approval.inbox_read', 'approval', null, { changes: { count: Math.min(limit, rows.length) } });
     return paginate(rows, limit);
@@ -285,8 +300,9 @@ export function recordRoutes(router, secure, settings) {
   router.post('/approvals/:id/withdraw', secure(async (db, ctx, req) => {
     const id = parse(uuid, req.params.id);
     const body = parse(z.strictObject({ reason }), req.body);
-    const reference = await one(db, 'SELECT record_id FROM approvals WHERE id=$1', [id]);
+    const reference = await one(db, 'SELECT id,kind,record_id FROM approvals WHERE id=$1', [id]);
     if (!reference) throw missing('approval', id);
+    if (reference.kind==='payment_reversal') return paymentApproval.withdraw(db,ctx,req,reference,body.reason);
     const record = await getRecord(db, ctx, reference.record_id, 'write', true);
     requireOwner(ctx, record);
     const approval = await one(db, 'SELECT * FROM approvals WHERE id=$1 FOR UPDATE', [id]);
@@ -310,8 +326,9 @@ export function recordRoutes(router, secure, settings) {
     const admission = await decideAdmissionApproval(db,ctx,req,settings,id);
     if (admission) return admission;
     const body = parse(decisionSchema, req.body);
-    const reference = await one(db, 'SELECT record_id,requester_id FROM approvals WHERE id=$1', [id]);
+    const reference = await one(db, 'SELECT id,kind,record_id,requester_id,approver_id,fee_payment_id,bank_payment_id FROM approvals WHERE id=$1', [id]);
     if (!reference) throw missing('approval', id);
+    if (reference.kind==='payment_reversal') return paymentApproval.decide(db,ctx,req,reference,body);
     const record = await getRecord(db, ctx, reference.record_id, 'approve', true);
     const approval = await one(db, 'SELECT * FROM approvals WHERE id=$1 FOR UPDATE', [id]);
     requireIndependentApprover(ctx, approval);

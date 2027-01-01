@@ -1,3 +1,4 @@
+import { receiptRoutes } from './fee-receipts.js';
 import { randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import express from 'express';
@@ -10,6 +11,7 @@ import { campusMasterRoutes } from './campus-masters.js';
 import { documentAssistanceRoutes } from './document-assistance.js';
 import { bankRoutes } from './bank-reconciliation.js';
 import { feeLedgerRoutes } from './fee-ledger.js';
+import { decidePaymentApproval, paymentAdjustmentRoutes, withdrawPaymentApproval } from './fee-reversal-workflow.js';
 import { admissionsWorkspaceRoutes } from './admissions-workspace.js';
 import { campusReportRoutes, overviewRoutes } from './campus-reports.js';
 import { enquiryRoutes } from './enquiries.js';
@@ -93,7 +95,7 @@ export function createApp({ pool, settings, storage, report = () => {}, register
   authRoutes(api, { pool, settings, dummyHash: hashPassword(token()) });
   registerSessionRoutes(api, secure, settings);
   adminRoutes(api, secure, settings);
-  recordRoutes(api, secure, settings);
+  recordRoutes(api, secure, settings,{ decide:decidePaymentApproval,withdraw:withdrawPaymentApproval });
   jobRoutes(api, secure);
   const rawFiles = express.raw({ type: () => true, limit: maxFileBytes, inflate: false });
   fileRoutes(api, secure, settings, storage, rawFiles);
@@ -104,6 +106,8 @@ export function createApp({ pool, settings, storage, report = () => {}, register
   applicationRoutes(api, secure, settings, documentView);
   admissionDecisionRoutes(api, secure, settings);
   feeLedgerRoutes(api, secure, settings);
+  receiptRoutes(api, secure);
+  paymentAdjustmentRoutes(api, secure, settings);
   bankRoutes(api, secure, settings, rawFiles, scanBankStatement);
   documentRoutes(api, secure, settings, storage, rawFiles);
   documentAssistanceRoutes(api, secure, settings, storage);

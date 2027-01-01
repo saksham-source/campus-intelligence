@@ -39,7 +39,9 @@ export async function closeApplication(db, ctx, app, status, reason, deadline = 
   }
   await db.query('UPDATE fee_plans SET closed_at=clock_timestamp() WHERE application_id=$1 AND closed_at IS NULL', [app.id]);
   await closeWaitingSpot(db,app.id);
-  if (await one(db,'SELECT receipt_no FROM fee_records WHERE application_id=$1 AND amount_paise>0 LIMIT 1',[app.id])) {
+  if (await one(db,`SELECT 1 FROM fee_records WHERE application_id=$1 AND amount_paise>0
+    UNION ALL SELECT 1 FROM fee_payments WHERE application_id=$1
+    UNION ALL SELECT 1 FROM fee_credits c JOIN fee_plans p ON p.id=c.plan_id WHERE p.application_id=$1 LIMIT 1`,[app.id])) {
     await flagFinance(db,ctx,app.id,status + '_with_payment');
   }
   const result = await one(db, `UPDATE applications SET status=$2,closure_reason=$3,closure_deadline=$4,

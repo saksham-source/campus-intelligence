@@ -1,3 +1,4 @@
+import { enrollmentAdapter } from './admission-enrollment.js';
 import { setTimeout } from 'node:timers/promises';
 import { bankImportAdapter } from './bank-reconciliation.js';
 import { config } from './config.js';
@@ -23,7 +24,7 @@ try {
       // The approval event is available for later modules; the foundation has no downstream side effects.
       'record.approved': async () => {},
       'record.corrected': async () => {},
-      first_instalment_paid: async () => {},
+      first_instalment_paid: enrollmentAdapter,
       student_enrolled: async () => {}
     }
   });

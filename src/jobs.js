@@ -38,12 +38,12 @@ async function dispatch(db, event, actorId) {
   return job?.id ?? (await one(db, 'SELECT id FROM jobs WHERE event_id=$1', [event.id])).id;
 }
 
-export async function publish(db, ctx, scope, type, objectId, producerKey, { dispatch: immediate = false } = {}) {
+export async function publish(db, ctx, scope, type, objectId, producerKey, { dispatch: immediate = false, payload = {} } = {}) {
   if (!Object.hasOwn(builtIn, type) && !Object.hasOwn(policies, type)) throw new Error('Undeclared outbox event type');
   const event = await one(db, `INSERT INTO outbox (organization_id,producer_key,event_type,office,campus_id,department_id,
-    actor_id,object_id,request_id,created_by,updated_by) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$7,$7)
+    actor_id,object_id,request_id,created_by,updated_by,payload) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$7,$7,$10)
     ON CONFLICT (organization_id,producer_key) DO NOTHING RETURNING *`,
-  [ctx.organizationId,producerKey,type,scope.office,scope.campus_id,scope.department_id,ctx.actorId,objectId,ctx.requestId])
+  [ctx.organizationId,producerKey,type,scope.office,scope.campus_id,scope.department_id,ctx.actorId,objectId,ctx.requestId,payload])
     ?? await one(db, 'SELECT * FROM outbox WHERE producer_key=$1', [producerKey]);
   if (event.event_type !== type || event.object_id !== objectId) throw new Error('Outbox identity already used for another action');
   return { event_id: event.id, ...(immediate && { job_id: await dispatch(db, event, ctx.actorId) }) };

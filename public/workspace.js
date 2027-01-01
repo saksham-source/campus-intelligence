@@ -344,8 +344,11 @@ async function loadApprovals(destination='approvals') {
     });
     return element('div', { class: 'entry' },
       element('h3', {}, row.title),
-      empty(row.kind === 'correction' ? 'Proposed title: ' + row.correction_title + ' · ' + row.request_reason : 'Initial approval'),
-      action('Open record', () => navigate(row.office, row.record_id)), form);
+      empty(row.kind==='payment_reversal' ? row.request_reason :
+        row.kind==='correction' ? 'Proposed title: '+row.correction_title+' · '+row.request_reason : 'Initial approval'),
+      row.kind!=='payment_reversal' ? action('Open record',() => navigate(row.office,row.record_id)) :
+        row.correction_title==='bank_payment' ? action('Review bank payment',() => navigate('bank-reconciliation',{ type:'payment',id:row.record_id },true)) :
+          element('a',{ href:'/api/v1/fee-receipts/'+row.record_id+'/pdf' },'Download receipt PDF'),form);
   });
   return list;
 }
@@ -573,7 +576,7 @@ function possibleTabs() {
     has('enquiries.manage') && 'enquiries', has('admissions.read') && 'applications',
     has('reports.admissions.aggregate') && 'reports', has('retention.read') && 'retention',
     has('users.manage') && 'administration', has('rules.approve') && !has('users.manage') && 'rules',has('rules.approve') && !has('users.manage') && 'fees',
-    has('admissions.read') && 'admissions', has('accounts.read') && 'fee-ledger', (has('payments.candidates') || has('audit.read')) && 'bank-reconciliation', has('accounts.read') && 'accounts',
+    has('admissions.read') && 'admissions', (has('accounts.read') || has('fees.own.read') || has('fees.linked.read')) && 'fee-ledger', (has('payments.candidates') || has('audit.read')) && 'bank-reconciliation', has('accounts.read') && 'accounts',
     (has('admissions.approve') || has('accounts.approve')) && 'approvals',
     (has('system.jobs') || has('admissions.jobs') || has('accounts.jobs')) && 'jobs',
     has('admissions.history') && !has('users.manage') && 'audit'

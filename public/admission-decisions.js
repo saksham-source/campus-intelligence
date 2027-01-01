@@ -35,6 +35,8 @@ export function admissionDecisionUI(ui) {
       terms.scholarship ? el('p',{},'Scholarship '+terms.scholarship.code+' · '+money(terms.scholarship.amount_paise)+' off tuition') : null,
       terms.deposit_paise > 0 ? el('p',{},'Refundable deposit '+money(terms.deposit_paise)) : null,
       table([t('Instalment'),t('Due on'),t('Amount')],terms.instalments.map(row => [String(row.number),row.due_on,money(row.amount_paise)])),
+      app.enrollment_state==='enrollment_pending' ? el('p',{ role:'status' },t('First instalment paid. Enrollment is pending.')) : null,
+      app.enrollment_state==='finance_review' ? el('p',{ role:'status' },t('Staff are reviewing the enrollment.')) : null,
       app.status === 'enrolled' && app.enrollment ? el('p',{},'Student number '+app.enrollment.student_no) : null);
   }
 

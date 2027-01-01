@@ -1,3 +1,4 @@
+import { flagFinance } from './admission-status.js';
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import { audit } from './audit.js';
@@ -6,8 +7,9 @@ import { lockAdmissionForPayment, lockFinanceCampus } from './admission-enrollme
 import { automaticCandidate, formulaVersion, possibleAutomaticReference, referenceTokens, scoreCandidates } from './bank-matching.js';
 import { maxCredit, parseStatement, statementMoney } from './bank-statement.js';
 import { one } from './db.js';
-import { checkVersion, forbidden, missing, page, paginate, parse, Problem, reason, uuid, wantedVersion } from './errors.js';
-import { canPost, feeDemands, findPlan, postBankAllocation, recordFeeReversal } from './fee-ledger.js';
+import { checkVersion, missing, page, paginate, parse, Problem, reason, uuid, wantedVersion } from './errors.js';
+import { canPost, feeDemands, findPlan, lockLedger, postBankAllocation } from './fee-ledger.js';
+import { receiptDetails } from './fee-receipts.js';
 import { idempotent } from './idempotency.js';
 import { AdapterFailure, publish } from './jobs.js';
 import { allows, requirePermission, requirePermissionScopes, requireResourcePermission, scopeSQL } from './permissions.js';
@@ -26,7 +28,8 @@ const lists = page.extend({ account_id:uuid.optional() });
 const queue = lists.extend({ state:z.enum(['in_queue','waiting_for_guardian','receipted','not_a_fee','reversed']).optional() });
 const allocation = z.strictObject({
   plan_id:uuid, amount_paise:z.number().int().min(1).max(maxCredit),
-  instalment_number:z.number().int().min(1).max(12).optional()
+  instalment_number:z.number().int().min(1).max(12).optional(),
+  plan_version:z.number().int().positive().optional()
 });
 const allocationDecision = z.strictObject({
   allocations:z.array(allocation).min(1).max(12),
@@ -78,9 +81,9 @@ function importView(item) {
     status:item.completed_at ? 'completed' : item.job_status ?? 'queued' };
 }
 
-async function getPayment(db, id) {
+export async function getBankPayment(db, id, { lock = false } = {}) {
   const item = await one(db,`SELECT p.*,${accountColumns} FROM bank_payments p
-    JOIN bank_accounts a ON a.id=p.account_id WHERE p.id=$1`,[id]);
+    JOIN bank_accounts a ON a.id=p.account_id WHERE p.id=$1`+(lock ? ' FOR UPDATE OF p NOWAIT' : ''),[id]);
   if (!item) throw missing(paymentType,id);
   return item;
 }
@@ -90,6 +93,7 @@ function paymentView(payment) {
     id:payment.id,account_id:payment.account_id,account_name:payment.account_name,
     original_import_id:payment.original_import_id,state:payment.state,version:payment.version,
     value_date:payment.value_date,amount_paise:Number(payment.amount_paise),created_at:payment.created_at,
+    score:payment.score ?? null,age_days:payment.age_days ?? null,
     reference:'Masked',narration:'Masked'
   };
 }
@@ -112,7 +116,7 @@ function decodeContact(settings, row) {
     ? JSON.parse(unseal(settings,row.contact_secret,contactContext(row.organization_id,row.application_id))) : null;
 }
 
-function inAccount(account, plan) {
+export function inAccount(account, plan) {
   return account.campus_id === plan.campus_id && (!account.department_id || account.department_id === plan.department_id);
 }
 
@@ -122,7 +126,7 @@ async function candidatePool(db, settings, account, scopeGrants) {
       FROM fee_demand_balances WHERE organization_id=$1 AND balance_paise>0
     )
     SELECT a.id AS application_id,a.application_no,a.full_name,a.organization_id,a.campus_id,a.department_id,
-      s.student_no,p.id AS plan_id,d.number,d.due_on,d.balance_paise,d.total_due,g.contact_secret
+      s.student_no,p.id AS plan_id,p.ledger_version AS plan_version,d.number,d.due_on,d.balance_paise,d.total_due,g.contact_secret
     FROM applications a JOIN fee_plans p ON p.application_id=a.id JOIN open_demands d ON d.plan_id=p.id
     LEFT JOIN section_enrollments e ON e.application_id=a.id LEFT JOIN students s ON s.id=e.student_id
     LEFT JOIN fee_guardian_contacts g ON g.application_id=a.id AND g.authorized_by=a.owner_id
@@ -163,19 +167,22 @@ async function transition(db, ctx, bank, to, actorKind, evidence) {
 }
 
 async function applyAllocations(db, ctx, settings, bank, targets, actorKind, evidence, note) {
+  await getBankPayment(db,bank.id,{ lock:true });
+  await lockLedger(db,null,targets.map(target => target.plan.id));
   const matched = await transition(db,ctx,bank,'matched',actorKind,evidence);
-  const receipts = [];
-  for (const { plan, app, data } of targets) {
-    const posted = await postBankAllocation(db,ctx,settings,matched,plan,app,data,note);
-    receipts.push(posted.receipt);
+  let receipt;
+  for (const target of targets) {
+    receipt = await postBankAllocation(db,ctx,settings,matched,target,note,receipt);
   }
+  const unapplied = Number(bank.amount_paise)-targets.flatMap(row => row.entries)
+    .reduce((sum,row) => sum+row.amount_paise,targets.reduce((sum,row) => sum+(row.credit ?? 0),0));
   const updated = await transition(db,ctx,matched,'receipted',actorKind,{
-    receipt_ids:receipts.map(row => row.id)
+    receipt_ids:[receipt.id],unapplied_paise:unapplied
   });
   await audit(db,ctx,'bank_payment.receipted',paymentType,bank.id,{
-    changes:{ receipt_count:receipts.length,actor_kind:actorKind }
+    changes:{ receipt_id:receipt.id,actor_kind:actorKind,unapplied_paise:unapplied }
   });
-  return { payment:paymentView(updated),receipts };
+  return { payment:paymentView(updated),receipts:[actorKind==='accounts' ? await receiptDetails(db,ctx,receipt.id) : receipt] };
 }
 
 function* batches(rows, size = 500) {
@@ -259,7 +266,7 @@ async function processImport(db, ctx, settings, item, data, scopeGrants) {
         const demands = await feeDemands(db,plan.id);
         const target = demands.find(row => row.number===selected.number);
         if (canPost(plan) && target?.balance_paise===source.amount_paise) {
-          const allocation = { plan,app,data:{ amount_paise:source.amount_paise,instalment_number:selected.number } };
+          const allocation = { plan,app,entries:[{ amount_paise:source.amount_paise,instalment_number:selected.number }] };
           await applyAllocations(db,ctx,settings,bank,[allocation],'system_rule',decisionsFor(ranked),'Verified by the bank statement matching rule.');
           matched++;
           const totalDue = selected.total_due-source.amount_paise;
@@ -353,46 +360,53 @@ async function uploadStatement(db, ctx, req, settings, scan) {
 
 async function changePayment(db, ctx, req, capability, states) {
   const id = parse(uuid,req.params.id);
-  let bank = await getPayment(db,id);
+  let bank = await getBankPayment(db,id);
   bankAccess(ctx,capability,bank,paymentType,id);
   await lockFinanceCampus(db,bank.campus_id);
-  bank = await getPayment(db,id);
+  bank = await getBankPayment(db,id,{ lock:true });
   checkVersion(wantedVersion(req),bank);
   if (!states.includes(bank.state)) throw new Problem(409,'INVALID_STATE','This action is unavailable for the current payment state.');
   return bank;
 }
 
 async function chooseTargets(db, ctx, bank, allocations, capability) {
+  const grouped = Map.groupBy(allocations,data => data.plan_id);
   const targets = [];
-  for (const data of allocations) {
-    const plan = await findPlan(db,data.plan_id);
+  for (const [id,entries] of grouped) {
+    const plan = await findPlan(db,id);
     if (!inAccount(bank,plan)) throw missing('fee_plan',plan.id);
     requireResourcePermission(ctx,capability,{ type:'fee_plan',id:plan.id,scope:plan });
-    targets.push({ plan,data });
+    targets.push({ plan,entries });
   }
-  const ordered = [...targets].sort((left,right) => left.plan.application_id.localeCompare(right.plan.application_id));
-  for (const target of ordered) {
+  for (const target of [...targets].sort((a,b) => a.plan.application_id.localeCompare(b.plan.application_id))) {
     target.app = await lockAdmissionForPayment(db,target.plan.application_id);
     target.plan = await findPlan(db,target.plan.id);
   }
   return targets;
+
 }
 
 async function allocatePayment(db, ctx, req, settings) {
   const data = parse(allocationDecision,req.body);
   const id = parse(uuid,req.params.id);
-  const bank = await getPayment(db,id);
+  const bank = await getBankPayment(db,id);
   bankAccess(ctx,'payments.allocate',bank,paymentType,id);
+  const versions = new Map();
+  for (const planId of new Set(data.allocations.map(row => row.plan_id))) {
+    const plan = await findPlan(db,planId);
+    if (!inAccount(bank,plan)) throw missing('fee_plan',planId);
+    requireResourcePermission(ctx,'payments.allocate',{ type:'fee_plan',id:planId,scope:plan });
+    versions.set(planId,plan.version);
+  }
   return idempotent(db,ctx,req,settings,'bank.allocate:'+id,{ ...data,version:wantedVersion(req) },async () => {
     const current = await changePayment(db,ctx,req,'payments.allocate',['in_queue']);
     const allocated = data.allocations.reduce((sum,row) => sum+row.amount_paise,0);
     if (allocated>Number(current.amount_paise)) {
       throw new Problem(422,'OVER_ALLOCATED','The selected allocations exceed the bank payment.');
     }
-    if (allocated<Number(current.amount_paise) || new Set(data.allocations.map(row => row.plan_id)).size!==data.allocations.length) {
-      throw new Problem(422,'ALLOCATION_TOTAL','Use each fee plan once and allocate the full payment across the verified plans.');
-    }
     const targets = await chooseTargets(db,ctx,current,data.allocations,'payments.allocate');
+    for (const target of targets) checkVersion(versions.get(target.plan.id),target.plan);
+    if (targets.length===1) targets[0].credit = Number(current.amount_paise)-allocated;
     const source = { ...openSource(settings,current),organization_id:current.organization_id,
       value_date:current.value_date,amount_paise:Number(current.amount_paise) };
     const pool = await candidatePool(db,settings,current,requirePermissionScopes(ctx,'payments.allocate',paymentType));
@@ -402,26 +416,59 @@ async function allocatePayment(db, ctx, req, settings) {
     return { http:201,body:await applyAllocations(db,ctx,settings,current,targets,'accounts',{
       verification_note:data.verification_note,allocations:data.allocations,...decisionsFor(selected)
     },data.verification_note) };
-  });
+  },{ permanent:true });
 }
 
-async function reverseBankPayment(db, ctx, req) {
-  const data = parse(z.strictObject({ reason,return_to_queue:z.boolean(),confirm:z.literal(true) }),req.body);
-  const bank = await changePayment(db,ctx,req,'accounts.approve',['receipted']);
-  const { rows } = await db.query(`SELECT p.id,p.plan_id,p.posted_by,a.id AS application_id
-    FROM bank_ledger_postings link JOIN fee_payments p ON p.id=link.fee_payment_id
-    JOIN applications a ON a.id=p.application_id LEFT JOIN fee_reversals r ON r.payment_id=p.id
-    WHERE link.bank_payment_id=$1 AND r.payment_id IS NULL ORDER BY a.id`,[bank.id]);
-  for (const row of rows) {
-    if (row.posted_by===ctx.actorId) throw forbidden(paymentType,bank.id,'SELF_APPROVAL');
-    const plan = await findPlan(db,row.plan_id);
-    requireResourcePermission(ctx,'accounts.approve',{ type:paymentType,id:bank.id,scope:plan });
-    await lockAdmissionForPayment(db,row.application_id);
-    await recordFeeReversal(db,ctx,row,plan,data.reason);
-  }
-  let updated = await transition(db,ctx,bank,'reversed','finance',{ reason:data.reason });
-  if (data.return_to_queue) updated = await transition(db,ctx,updated,'in_queue','finance',{ reason:'approved_reassessment' });
-  await audit(db,ctx,'bank_payment.reversed',paymentType,bank.id,{ changes:{ return_to_queue:data.return_to_queue } });
+async function bankRemainder(db,bank) {
+  return one(db,`SELECT f.payment_id AS source_id, coalesce(f.amount_paise-(
+    SELECT sum(p.amount_paise) FROM fee_receipt_payments part JOIN fee_payments p ON p.id=part.payment_id
+    WHERE part.receipt_id=f.id
+  ),0) AS amount_paise,c.plan_id AS beneficiary_plan_id
+  FROM bank_ledger_postings link JOIN fee_records f ON f.payment_id=link.fee_payment_id
+  LEFT JOIN fee_credits c ON c.payment_id=f.payment_id
+  WHERE link.bank_payment_id=$1 AND link.decision_version=$2 ORDER BY f.id LIMIT 1`,[bank.id,bank.version-1]);
+}
+
+async function assignBankCredit(db,ctx,req,settings) {
+  const data = parse(z.strictObject({ plan_id:uuid,verification_note:reason.max(300),confirm:z.literal(true) }),req.body);
+  const id = parse(uuid,req.params.id);
+  const bank = await getBankPayment(db,id);
+  bankAccess(ctx,'payments.allocate',bank,paymentType,id);
+  const plan = await findPlan(db,data.plan_id);
+  if (!inAccount(bank,plan)) throw missing('fee_plan',plan.id);
+  requireResourcePermission(ctx,'payments.allocate',{ type:'fee_plan',id:plan.id,scope:plan });
+  return idempotent(db,ctx,req,settings,'bank.credit.assign:'+id,{ data,version:wantedVersion(req) },async () => {
+    const current = await changePayment(db,ctx,req,'payments.allocate',['receipted']);
+    const app = await lockAdmissionForPayment(db,plan.application_id);
+    if (!canPost(await findPlan(db,plan.id))) throw new Problem(409,'PLAN_NOT_COLLECTIBLE','Choose an open fee plan for the verified beneficiary.');
+    if (await one(db,"SELECT id FROM approvals WHERE bank_payment_id=$1 AND status='pending'",[id])) {
+      throw new Problem(409,'APPROVAL_PENDING','Resolve the pending correction before assigning the remainder.');
+    }
+    const remainder = await bankRemainder(db,current);
+    if (!remainder || remainder.beneficiary_plan_id || Number(remainder.amount_paise)<=0) {
+      throw new Problem(409,'NO_UNAPPLIED_PAYMENT','This payment has no unassigned remainder.');
+    }
+    await lockLedger(db,remainder.source_id,[plan.id]);
+    await db.query(`INSERT INTO fee_credits (organization_id,payment_id,plan_id,amount_paise,verified_by,verification_note)
+      VALUES ($1,$2,$3,$4,$5,$6)`,[ctx.organizationId,remainder.source_id,plan.id,remainder.amount_paise,ctx.actorId,data.verification_note]);
+    await db.query('UPDATE fee_plans SET ledger_version=ledger_version+1 WHERE id=$1',[plan.id]);
+    if (app.status==='accepted' && !await one(db,`SELECT application_id FROM seat_holds WHERE application_id=$1
+      AND status='active' AND expires_at>clock_timestamp()`,[app.id])) {
+      await flagFinance(db,ctx,app.id,'late_payment');
+    }
+    await audit(db,ctx,'bank_payment.credit_assigned',paymentType,id,{
+      changes:{ plan_id:plan.id,payment_id:remainder.source_id,amount_paise:Number(remainder.amount_paise) }
+    });
+    return { http:201,body:{ plan_id:plan.id,amount_paise:Number(remainder.amount_paise) } };
+  },{ permanent:true });
+}
+
+export async function markBankReversed(db,ctx,bank,approval) {
+  let updated = await transition(db,ctx,bank,'reversed','finance',{ approval_id:approval.id });
+  if (approval.return_to_queue) updated = await transition(db,ctx,updated,'in_queue','finance',{ reason:'approved_reassessment' });
+  await audit(db,ctx,'bank_payment.reversed',paymentType,bank.id,{
+    changes:{ approval_id:approval.id,return_to_queue:approval.return_to_queue }
+  });
   return paymentView(updated);
 }
 
@@ -503,7 +550,7 @@ async function contactForOwner(db,ctx,id) {
 function displayCandidates(ranked) {
   return ranked.map(row => ({
     ...evidenceFor(row),application_no:row.application_no,student_no:row.student_no,full_name:row.full_name,
-    due_on:row.due_on,open_paise:row.balance_paise,total_due_paise:row.total_due
+    due_on:row.due_on,open_paise:row.balance_paise,total_due_paise:row.total_due,plan_version:row.plan_version
   }));
 }
 
@@ -567,28 +614,30 @@ export function bankRoutes(router, secure, settings, rawParser, scan = bytes => 
     return paginate(rows.map(paymentView),limit);
   }));
   router.get('/payments/:id',secure(async (db,ctx,req) => {
-    const bank = await getPayment(db,parse(uuid,req.params.id));
+    const bank = await getBankPayment(db,parse(uuid,req.params.id));
     bankAccess(ctx,readCapability,bank,paymentType,bank.id);
     const staff = allows(ctx,readCapability,bank);
     const events = await db.query(`SELECT e.version,e.actor_id,e.actor_kind,e.from_state,e.to_state,e.occurred_at,u.name AS actor_name,
       CASE WHEN $2 THEN e.evidence ELSE e.evidence - ARRAY['verification_note','reason'] END AS evidence
       FROM bank_payment_events e JOIN users u ON u.id=e.actor_id WHERE e.payment_id=$1 ORDER BY e.version`,[bank.id,staff]);
-    const receipts = await db.query(`SELECT f.id,f.receipt_no,f.amount_paise, p.plan_id,(r.payment_id IS NOT NULL) AS reversed
+    const receipts = await db.query(`SELECT f.id,f.receipt_no,f.amount_paise,p.plan_id,(r.payment_id IS NOT NULL) AS reversed
       FROM bank_ledger_postings l JOIN fee_payments p ON p.id=l.fee_payment_id JOIN fee_records f ON f.payment_id=p.id
       LEFT JOIN fee_reversals r ON r.payment_id=p.id WHERE l.bank_payment_id=$1 ORDER BY l.decision_version,f.receipt_no`,[bank.id]);
+    const remainder = staff && bank.state==='receipted' ? await bankRemainder(db,bank) : null;
+    const approval = staff && await one(db,"SELECT id,version,requester_id=$2 AS my_request FROM approvals WHERE bank_payment_id=$1 AND status='pending'",[bank.id,ctx.actorId]);
     const followup = bank.state==='waiting_for_guardian' && await one(db,`SELECT plan_id,due_at,
       assigned_to=$3 AS assigned_to_me FROM bank_guardian_followups WHERE payment_id=$1 AND decision_version=$2`,
     [bank.id,bank.version,ctx.actorId]);
     await audit(db,ctx,'bank_payment.read',paymentType,bank.id);
     return { ...paymentView(bank),payer:staff ? openSource(settings,bank).payer : undefined,
       events:events.rows,receipts:receipts.rows,followup:followup || null,
-      can_allocate:allows(ctx,'payments.allocate',bank),can_reverse:allows(ctx,'accounts.approve',bank)
-        && !events.rows.some(event => event.to_state==='matched' && event.actor_id===ctx.actorId
-          && event.version===bank.version-1),
+      unapplied_paise:Number(remainder?.amount_paise ?? 0),beneficiary_plan_id:remainder?.beneficiary_plan_id,
+      pending_approval_id:approval?.id,approval_version:approval?.version,my_request:approval?.my_request,can_allocate:allows(ctx,'payments.allocate',bank),
+      can_request_reversal:allows(ctx,'payment_adjustments.request',bank) && !approval,
       can_follow_up:allows(ctx,'accounts.guardian_contact',bank) };
   }));
   router.get('/payments/:id/import-lines',secure(async (db,ctx,req) => {
-    const bank = await getPayment(db,parse(uuid,req.params.id));
+    const bank = await getBankPayment(db,parse(uuid,req.params.id));
     bankAccess(ctx,'accounts.history',bank,paymentType,bank.id);
     const { limit=25,cursor } = parse(page,req.query);
     const { rows } = await db.query(`SELECT id,row_number,recorded_at,payment_id,import_id,duplicate FROM bank_import_lines
@@ -599,7 +648,7 @@ export function bankRoutes(router, secure, settings, rawParser, scan = bytes => 
     return paginate(rows,limit);
   }));
   router.get('/payments/:id/candidates',secure(async (db,ctx,req) => {
-    const bank = await getPayment(db,parse(uuid,req.params.id));
+    const bank = await getBankPayment(db,parse(uuid,req.params.id));
     requireResourcePermission(ctx,readCapability,{ type:paymentType,id:bank.id,scope:bank });
     const { q='' } = parse(z.strictObject({ q:z.string().trim().max(120).optional() }),req.query);
     const pool = await candidatePool(db,settings,bank,requirePermissionScopes(ctx,readCapability,paymentType));
@@ -620,10 +669,10 @@ export function bankRoutes(router, secure, settings, rawParser, scan = bytes => 
     await audit(db,ctx,'bank_payment.not_a_fee',paymentType,bank.id);
     return paymentView(updated);
   }));
-  router.post('/payments/:id/reversal',secure(reverseBankPayment));
+  router.post('/payments/:id/credit-beneficiary',secure((db,ctx,req) => assignBankCredit(db,ctx,req,settings)));
   router.post('/payments/:id/guardian-followup',secure(startGuardian));
   router.get('/payments/:id/guardian-followup/contact',secure(async (db,ctx,req) => {
-    const bank = await getPayment(db,parse(uuid,req.params.id));
+    const bank = await getBankPayment(db,parse(uuid,req.params.id));
     bankAccess(ctx,'accounts.guardian_contact',bank,paymentType,bank.id);
     const row = await guardianAssignment(db,ctx,bank);
     await audit(db,ctx,'bank_payment.guardian_contact_checked',paymentType,bank.id,{ changes:{ authorized:Boolean(activeContact(row)) } });

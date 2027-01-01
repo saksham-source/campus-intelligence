@@ -1,9 +1,11 @@
+import { paymentCorrectionUI } from './fee-reversal.js';
+
 const moneyFormat = new Intl.NumberFormat('en-IN',{ style:'currency',currency:'INR' });
 const dayFormat = new Intl.DateTimeFormat('en-IN',{ dateStyle:'medium',timeZone:'UTC' });
 export const money = paise => moneyFormat.format(paise/100);
 const day = value => dayFormat.format(new Date(value+'T00:00:00Z'));
 const methods = [['bank_transfer','Bank transfer'],['cash','Cash'],['card','Card']];
-const methodName = value => methods.find(([key]) => value===key)?.[1] ?? value;
+const methodName = value => ({ credit:'Credit application',legacy:'Earlier receipt' })[value] ?? methods.find(([key]) => value===key)?.[1] ?? value;
 
 export function rupeesToPaise(value) {
   if (!/^\d{1,9}(\.\d{1,2})?$/.test(value)) return 0;
@@ -15,6 +17,7 @@ export function rupeesToPaise(value) {
 export function feeLedgerUI(ui) {
   const { element:el,api,action,notice,field,select,submitButton,submitForm,panel,empty,state,
     appendPages,navigate,versionOptions,currentUser } = ui;
+  const correction = paymentCorrectionUI(ui);
 
   function definition(label,value) {
     return el('div',{},el('dt',{},label),el('dd',{},value));
@@ -33,15 +36,17 @@ export function feeLedgerUI(ui) {
         el('h2',{ id:'fee-receipt-heading' },'Payment receipt'),
         el('strong',{},receipt.receipt_no),receipt.reversed_at ? state('reversed') : null),
       el('dl',{ class:'fee-receipt-facts' },
-        definition('Application',receipt.application_no),definition('Issued',day(receipt.issued_on)),
-        definition('Payment date',day(receipt.received_on)),definition('Method',methodName(receipt.method))),
+        receipt.application_no ? definition('Application',receipt.application_no) : null,definition('Issued',day(receipt.issued_on)),
+        receipt.received_on ? definition('Payment date',day(receipt.received_on)) : null,definition('Method',methodName(receipt.method))),
       el('dl',{ class:'fee-lines' },
-        ...receipt.allocations.map(row => definition('Instalment '+row.instalment_number,money(row.amount_paise))),
+        ...receipt.allocations.map(row => definition([row.application_no,'Instalment '+row.instalment_number].filter(Boolean).join(' · '),money(row.amount_paise))),
         receipt.credit_paise ? definition('Unapplied credit',money(receipt.credit_paise)) : null,
-        definition('Original payment',money(receipt.amount_paise))),
+        receipt.unapplied_paise ? definition('Unapplied at issue',money(receipt.unapplied_paise)) : null,
+        definition('Original receipt amount',money(receipt.amount_paise))),
       receipt.reversal_reason ? el('p',{ class:'muted fee-staff-note' },receipt.reversal_reason) : null,
       el('div',{ class:'controls fee-receipt-actions' },
-        action('Print receipt',() => window.print(),'primary'),
+        el('a',{ href:'/api/v1/fee-receipts/'+receipt.id+'/pdf',download:'' },'Download PDF'),
+        action('Print receipt',() => window.print()),
         el('button',{ type:'button',autofocus:'' },'Close'))].filter(Boolean));
     dialog.querySelector('[autofocus]').addEventListener('click',() => dialog.close());
     document.body.append(dialog);
@@ -49,7 +54,7 @@ export function feeLedgerUI(ui) {
   }
 
   function postForm(plan) {
-    const open = plan.instalments.filter(row => row.balance_paise>0);
+    const open = plan.instalments.filter(row => row.balance_paise>0).sort((a,b) => a.due_on.localeCompare(b.due_on) || a.number-b.number);
     const amount = field('Amount in rupees','amount_paise',{
       inputmode:'decimal',required:'',maxlength:12,pattern:'[0-9]{1,9}(\\.[0-9]{1,2})?',autocomplete:'off'
     });
@@ -99,6 +104,7 @@ export function feeLedgerUI(ui) {
       await navigate('fee-ledger',plan.id,true);
       notice({
         finance_review:'Payment posted. Admissions needs to review the seat entitlement.',
+        enrollment_pending:'Receipt issued. Enrollment is pending.',
         enrolled:'Payment posted. Enrollment is confirmed.'
       }[result.status] ?? 'Payment posted and receipt issued.');
       receiptDialog(result.receipt);
@@ -106,30 +112,16 @@ export function feeLedgerUI(ui) {
     return panel('Record a verified payment',form);
   }
 
-  function reversalForm(plan,row) {
-    const form = el('form',{},
-      field('Reason for reversal','reason',{ required:'',minlength:5,maxlength:500 }),
-      submitButton('Confirm reversal'));
-    const details = el('details',{},el('summary',{},'Reverse payment'),
-      empty('A reversal reopens the affected instalments and flags the application for review.'),form);
-    submitForm(form,async ({ reason }) => {
-      await api('/fee-payments/'+row.payment_id+'/reversal',{
-        method:'POST',version:plan.version,data:{ reason,confirm:true }
-      });
-      await navigate('fee-ledger',plan.id,true);
-      notice('Payment reversed and ledger updated.');
-    });
-    return details;
-  }
-
   function receiptRow(plan,row) {
     const open = action('View receipt',async () => receiptDialog(await api('/fee-receipts/'+row.id),open));
+    const refresh = async message => { await navigate('fee-ledger',plan.id,true); notice(message); };
     return el('li',{ class:'fee-receipt-row' },
       el('div',{},el('strong',{},row.receipt_no),el('div',{ class:'muted' },day(row.issued_on)+' · '+methodName(row.method))),
       el('strong',{ class:'fee-amount' },money(row.amount_paise)),
       row.reversed_at ? state('reversed') : null,
       open,
-      row.can_reverse ? reversalForm(plan,row) : null,
+      row.pending_approval_id ? correction.pending(row,refresh) : null,
+      row.can_request_reversal ? correction.request('/fee-payments/'+row.payment_id+'/reversal',plan.version,refresh) : null,
       row.bank_payment_id ? action('Open bank payment',() => navigate('bank-reconciliation',{ type:'payment',id:row.bank_payment_id },true)) : null);
   }
 
@@ -184,7 +176,8 @@ export function feeLedgerUI(ui) {
         notice('Earlier receipt reconciled.');
       });
       return el('article',{ class:'bank-list-row' },
-        el('div',{},el('strong',{},row.receipt_no),el('p',{ class:'muted' },money(row.amount_paise))),
+        el('div',{},el('strong',{},row.receipt_no),el('p',{ class:'muted' },money(row.amount_paise)),
+          action('View receipt',async () => receiptDialog(await api('/fee-receipts/'+row.id)))),
         row.reconciled_at ? state('reconciled') : first.can_reconcile ? el('details',{},
           el('summary',{},'Reconcile receipt'),form) : state('pending'));
     }
@@ -197,6 +190,66 @@ export function feeLedgerUI(ui) {
       list.append(next);
     }
     return panel('Earlier receipts',list);
+  }
+
+  async function creditHistory(plan) {
+    const list = el('ul',{ class:'fee-receipt-list' });
+    const section = panel('Credit history',list);
+    const path = '/fee-plans/'+plan.id+'/credits';
+    const item = source => {
+      const open = source.receipt_id
+        ? action('View source receipt',async () => receiptDialog(await api('/fee-receipts/'+source.receipt_id),open))
+        : el('span',{ class:'muted' },'Source receipt '+source.source_receipt_no);
+      const available = Math.min(source.balance_paise,plan.balance_paise);
+      const apply = plan.can_post && available>0;
+      const controls = apply ? el('form',{},
+        field('Amount in rupees','amount',{ required:'',inputmode:'decimal',value:String(available/100) }),
+        select('Apply to','target',[['','Earliest outstanding instalments'],
+          ...plan.instalments.filter(row => row.balance_paise>0).map(row => [String(row.number),'Instalment '+row.number])]),
+        field('Verification note','verification_note',{ required:'',minlength:5,maxlength:300 }),
+        submitButton('Apply credit and issue receipt')) : null;
+      if (controls) submitForm(controls,async ({ amount,target,verification_note },form) => {
+        const amount_paise = rupeesToPaise(amount);
+        if (!amount_paise) throw new Error('Enter a positive rupee amount with up to two decimal places.');
+        const data = { amount_paise,verification_note,confirm:true,...(target && { instalment_number:Number(target) }) };
+        const result = await api(path+'/'+source.id+'/applications',{ method:'POST',data,...versionOptions(form,data,plan.version) });
+        await navigate('fee-ledger',plan.id,true);
+        notice(result.status==='enrollment_pending' ? 'Credit applied. Enrollment is pending.' : 'Credit applied.');
+        receiptDialog(result.receipt);
+      });
+      return el('li',{ class:'stack' },el('dl',{ class:'fee-lines' },
+        definition('Credit recorded',money(source.amount_paise)),definition('Available',money(source.balance_paise))),
+        source.reversed_at ? state('reversed') : null,open,
+        source.applications.length ? el('ul',{},...source.applications.map(applied => el('li',{},
+          applied.receipt_no+' · '+money(applied.amount_paise),applied.reversed_at ? state('reversed') : null))) : null,
+        controls ? el('details',{},el('summary',{},'Apply credit'),controls) : null);
+    };
+    async function load(cursor,more) {
+      const result = await api(path+(cursor ? '?cursor='+encodeURIComponent(cursor) : ''));
+      list.append(...result.items.map(item));
+      more?.remove();
+      if (result.next_cursor) {
+        const next = action('Load more credits',() => load(result.next_cursor,next));
+        section.append(next);
+      }
+    }
+    await load();
+    return list.children.length ? section : null;
+  }
+
+  function shareReceipts(plan) {
+    const form = el('form',{},
+      field('Guardian account ID','guardian',{ required:'',minlength:36,maxlength:36,autocapitalize:'off' }),
+      select('Receipt access','access',[['grant','Grant access'],['revoke','Revoke access']]),
+      submitButton('Save receipt access'));
+    submitForm(form,async ({ guardian,access }) => {
+      await api('/fee-plans/'+plan.id+'/guardian-access/'+encodeURIComponent(guardian),{
+        method:'PUT',data:{ authorized:access==='grant' }
+      });
+      notice(access==='grant' ? 'Guardian receipt access granted.' : 'Guardian receipt access revoked.');
+    });
+    return el('details',{},el('summary',{},'Share the ledger and receipts with a guardian'),
+      empty('Ask the guardian for the account ID shown on their Fee ledger page.'),form);
   }
 
   async function ledger(id) {
@@ -236,6 +289,8 @@ export function feeLedgerUI(ui) {
         el('div',{},el('h2',{ id:'fee-ledger-person' },plan.full_name || plan.application_no),
           el('p',{ class:'muted' },[plan.application_no,plan.campus,plan.section,plan.student_no].filter(Boolean).join(' · '))),
         state(plan.closed_at ? 'closed' : plan.status)),
+      plan.enrollment_state==='enrollment_pending' ? el('p',{ role:'status' },'First instalment paid. Enrollment is pending.') : null,
+      plan.enrollment_state==='finance_review' ? el('p',{ role:'status' },'Staff are reviewing the enrollment.') : null,
       legacy,el('dl',{ class:'fee-summary-amounts' },
         definition('Outstanding',money(plan.balance_paise)),
         definition('Fee income collected',money(plan.fee_income_paid_paise)),
@@ -244,12 +299,14 @@ export function feeLedgerUI(ui) {
     const consent = currentUser().permissions.includes('applications.own.read') ? guardianConsent(plan) : null;
     const paymentPanel = plan.can_post && plan.balance_paise>0 ? postForm(plan) : null;
     const staff = currentUser().permissions.includes('accounts.read');
-    const earlier = staff ? await legacyReceipts(plan) : null;
+    const [earlier,credits] = await Promise.all([staff ? legacyReceipts(plan) : null,creditHistory(plan)]);
+    const own = currentUser().permissions.includes('applications.own.read');
+    const share = own && plan.student_id ? shareReceipts(plan) : null;
     const work = el('div',{ class:'fee-ledger-grid' },
-      el('div',{ class:'stack' },schedule,history,earlier),el('div',{ class:'stack' },paymentPanel,snapshot,consent));
+      el('div',{ class:'stack' },schedule,history,credits,earlier),el('div',{ class:'stack' },paymentPanel,snapshot,consent,share));
     return el('div',{ class:'stack fee-ledger',lang:'en' },
-      el('div',{ class:'controls' },action(staff ? 'Back to fee plans' : 'Back to application',
-        () => staff ? navigate('fee-ledger',null,true) : navigate('my-applications',plan.application_id,true)),
+      el('div',{ class:'controls' },action(own && !staff ? 'Back to application' : 'Back to fee plans',
+        () => own && !staff ? navigate('my-applications',plan.application_id,true) : navigate('fee-ledger',null,true)),
       action('Refresh ledger',() => navigate('fee-ledger',id,true)),
       paymentPanel && action('Record payment',() => paymentPanel.querySelector('input').focus(),'fee-payment-jump')),
       summary,work);
@@ -271,8 +328,12 @@ export function feeLedgerUI(ui) {
       await appendPages(next,'/fee-plans?q='+encodeURIComponent(q.trim()),render);
       results.replaceChildren(...next.childNodes);
     });
-    return el('div',{ class:'stack fee-ledger' },
-      action('Bank reconciliation',() => navigate('bank-reconciliation',null,true)),panel('Fee plans',form,results));
+    const permissions = currentUser().permissions;
+    const account = permissions.includes('fees.linked.read') ? panel('Guardian account ID',
+      el('code',{},currentUser().id),empty('Share this ID with your student to link their fee plan.')) : null;
+    return el('div',{ class:'stack fee-ledger' },account,
+      permissions.includes('accounts.read') ? action('Bank reconciliation',() => navigate('bank-reconciliation',null,true)) : null,
+      panel('Fee plans',form,results));
   }
 
   return id => id ? ledger(id) : list();

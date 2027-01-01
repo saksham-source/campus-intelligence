@@ -1,3 +1,4 @@
+import { paymentCorrectionUI } from './fee-reversal.js';
 import { money, rupeesToPaise } from './fee-ledger.js';
 
 const csvHeader = 'value_date,reference,payer,narration,credit,debit';
@@ -13,6 +14,7 @@ const stateLabel = value => stateLabels.find(([key]) => key===value)?.[1] ?? val
 export function bankUI(ui) {
   const { element:el,api,action,notice,field,select,submitButton,submitForm,panel,empty,state,
     appendPages,navigate,versionOptions,has } = ui;
+  const correction = paymentCorrectionUI(ui);
   const open = (type,id) => navigate('bank-reconciliation',type ? { type,id } : null,true);
   const verification = (name='verification_note') => field('Verification note',name,{ required:'',minlength:5,maxlength:300 });
   const status = value => state(stateLabel(value));
@@ -190,7 +192,7 @@ export function bankUI(ui) {
     const allocate = el('form',{ class:'stack' },working,verification(),
       el('label',{ class:'choice' },el('input',{ type:'checkbox',required:'' }),
         'I checked the source and approve these allocations.'),
-      submitButton('Confirm and issue receipts'));
+      submitButton('Confirm and issue receipt'));
     allocate.hidden = true;
     const applied = el('p',{ class:'muted','aria-live':'polite' });
     const picked = el('div',{ class:'stack' });
@@ -198,10 +200,13 @@ export function bankUI(ui) {
     function updateRemaining() {
       const amounts = [...working.querySelectorAll('input')].map(input => rupeesToPaise(input.value));
       const left = payment.amount_paise-amounts.reduce((total,amount) => total+amount,0);
-      applied.textContent = left < 0 ? bankAmount(-left)+' over the payment total' : bankAmount(left)+' left to allocate';
+      const owners = new Set(chosen.map(row => row.plan_id)).size;
+      applied.textContent = left < 0 ? bankAmount(-left)+' over the payment total'
+        : left===0 ? 'Payment fully allocated'
+          : bankAmount(left)+(owners===1 ? ' will be credited to this ledger' : ' will stay on the payment pending beneficiary verification');
       for (const [index,input] of [...working.querySelectorAll('input')].entries()) {
         const excess = Math.max(0,amounts[index]-chosen[index].open_paise);
-        input.closest('.bank-allocation-line').querySelector('.bank-excess').textContent = excess ? bankAmount(excess)+' becomes unapplied credit.' : '';
+        input.closest('.bank-allocation-line').querySelector('.bank-excess').textContent = excess ? bankAmount(excess)+' above the outstanding instalment balance.' : '';
       }
     }
 
@@ -224,13 +229,13 @@ export function bankUI(ui) {
     }
 
     function choose(row) {
-      if (chosen.some(item => item.plan_id===row.plan_id)) {
-        notice('Remove the existing allocation for this fee plan before changing its instalment.',true);
+      if (chosen.some(item => item.plan_id===row.plan_id && item.instalment_number===row.instalment_number)) {
+        notice('This instalment is already selected. Edit its amount below.',true);
         return;
       }
       saveDraft();
       const remaining = payment.amount_paise-chosen.reduce((total,item) => total+rupeesToPaise(item.tender),0);
-      chosen.push({ ...row,tender:remaining>0 ? String(remaining/100) : '' });
+      chosen.push({ ...row,tender:remaining>0 ? String(Math.min(remaining,row.open_paise)/100) : '' });
       render();
       working.querySelector('[name=split_'+(chosen.length-1)+']').focus();
     }
@@ -240,11 +245,11 @@ export function bankUI(ui) {
       submitForm(allocate,async ({ verification_note },form) => {
         saveDraft();
         const allocations = chosen.map(row => ({
-          plan_id:row.plan_id,instalment_number:row.instalment_number,amount_paise:rupeesToPaise(row.tender)
+          plan_id:row.plan_id,plan_version:row.plan_version,instalment_number:row.instalment_number,amount_paise:rupeesToPaise(row.tender)
         }));
         const data = { allocations,verification_note,confirm:true };
         await api('/payments/'+payment.id+'/allocations',{ method:'POST',data,...versionOptions(form,data,payment.version) });
-        await afterDecision('Payment allocated and receipts issued.');
+        await afterDecision('Payment allocated and receipt issued.');
       });
       picked.append(allocate);
     }
@@ -312,19 +317,36 @@ export function bankUI(ui) {
       });
       return el('details',{},el('summary',{},'Non-fee income'),form);
     }
-    if (payment.state==='receipted' && payment.can_reverse) {
-      const form = el('form',{},field('Reason for reversal','reason',{ required:'',minlength:5,maxlength:500 }),
-        el('label',{ class:'choice' },el('input',{ name:'return_to_queue',type:'checkbox' }),'Return this payment to the matching queue'),
-        el('label',{ class:'choice' },el('input',{ type:'checkbox',required:'' }),'Reverse every receipt issued for this bank decision.'),
-        submitButton('Confirm reversal'));
-      submitForm(form,async ({ reason,return_to_queue }) => {
-        await api('/payments/'+payment.id+'/reversal',{ method:'POST',version:payment.version,
-          data:{ reason,return_to_queue:Boolean(return_to_queue),confirm:true } });
-        await afterDecision('Payment reversed. The original receipts remain in history.');
-      });
-      return el('details',{},el('summary',{},'Reverse bank payment'),form);
+    if (payment.pending_approval_id) return correction.pending(payment,afterDecision);
+    if (payment.state==='receipted' && payment.can_request_reversal) {
+      return correction.request('/payments/'+payment.id+'/reversal',payment.version,afterDecision,true);
     }
     return null;
+  }
+
+  function creditBeneficiary(payment,refresh) {
+    if (!payment.unapplied_paise) return null;
+    if (payment.beneficiary_plan_id) return controls(empty(bankAmount(payment.unapplied_paise)+' assigned to the verified beneficiary.'),
+      action('Open credited ledger',() => navigate('fee-ledger',payment.beneficiary_plan_id,true)));
+    const message = empty(bankAmount(payment.unapplied_paise)+' is awaiting a verified beneficiary.');
+    if (!payment.can_allocate || payment.pending_approval_id) return message;
+    const results = el('div',{ class:'stack','aria-live':'polite' });
+    const find = el('form',{ class:'bank-filter' },field('Application or student number','q',{ type:'search',required:'',maxlength:120 }),
+      submitButton('Find fee plan'));
+    submitForm(find,async ({ q }) => {
+      const { items } = await api('/fee-plans?limit=10&q='+encodeURIComponent(q.trim()));
+      const plans = items.filter(plan => !plan.closed_at && ['accepted','enrolled'].includes(plan.status));
+      if (!plans.length) { results.replaceChildren(empty('No open fee plans found.')); return; }
+      const form = el('form',{},select('Verified beneficiary','plan_id',
+        plans.map(row => [row.id,row.application_no+' · '+row.full_name])),verification(),submitButton('Assign credit'));
+      submitForm(form,async ({ plan_id,verification_note },current) => {
+        const data = { plan_id,verification_note,confirm:true };
+        await api('/payments/'+payment.id+'/credit-beneficiary',{ method:'POST',data,...versionOptions(current,data,payment.version) });
+        await refresh('Remainder credited to the verified ledger.');
+      });
+      results.replaceChildren(form);
+    });
+    return el('details',{},el('summary',{},'Verify the remaining credit'),message,find,results);
   }
 
   async function paymentPage(id) {
@@ -350,10 +372,11 @@ export function bankUI(ui) {
       panel(bankAmount(payment.amount_paise),controls(status(payment.state),buttonTo('Open original import','import',payment.original_import_id)),
         facts(fact('Bank account',payment.account_name),fact('Value date',payment.value_date),
           payment.payer ? fact('Payer',payment.payer) : null,fact('Bank reference',payment.reference)),
-        otherDecision(payment,afterDecision),
+        creditBeneficiary(payment,afterDecision),otherDecision(payment,afterDecision),
         payment.receipts.length ? el('ul',{ class:'bank-timeline' },...payment.receipts.map(row => el('li',{},
           row.receipt_no+' · '+bankAmount(row.amount_paise)+' ',row.reversed && status('reversed'),
-          has('accounts.read') && action('Open fee ledger',() => navigate('fee-ledger',row.plan_id,true))))) : null),
+          has('accounts.read') && controls(el('a',{ href:'/api/v1/fee-receipts/'+row.id+'/pdf',download:'' },'Download receipt PDF'),
+            action('Open fee ledger',() => navigate('fee-ledger',row.plan_id,true)))))) : null),
       guardianOutcome(payment,afterDecision),review,
       el('div',{ class:'bank-layout' },panel('Decision history',el('ol',{ class:'bank-timeline' },transitions)),
         panel('Statement appearances',imports)));

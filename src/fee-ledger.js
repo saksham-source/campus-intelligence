@@ -1,10 +1,11 @@
 import { z } from 'zod';
-import { completeAdmissionPayment, lockAdmissionForPayment, lockFinanceCampus } from './admission-enrollment.js';
+import { enrollmentState, lockAdmissionForPayment, lockFinanceCampus } from './admission-enrollment.js';
 import { flagFinance } from './admission-status.js';
 import { audit } from './audit.js';
 import { one } from './db.js';
 import { checkVersion, forbidden, missing, page, paginate, parse, Problem, reason, uuid, wantedVersion } from './errors.js';
-import { requestKey } from './idempotency.js';
+import { guardianCanRead, receiptDetails } from './fee-receipts.js';
+import { idempotent, requestKey } from './idempotency.js';
 import { publish } from './jobs.js';
 import { allows, capabilities, requirePermissionScopes, requireResourcePermission, scopeSQL } from './permissions.js';
 import { keyedDigest } from './security.js';
@@ -23,7 +24,9 @@ const posting = z.strictObject({
 const search = page.extend({ q:z.string().trim().max(120).optional() });
 const planSelect = `SELECT p.id,p.application_id,p.terms,p.fee_structure_id,p.collectible_at,p.closed_at,p.ledger_version AS version,
   a.organization_id,a.campus_id,a.department_id,a.owner_id,a.status,a.application_no,a.full_name,
-  c.name AS campus,s.name AS section,e.student_id,student.student_no,
+  c.name AS campus,s.name AS section,e.student_id,student.student_no,student.user_id AS student_user_id,
+  e.student_id IS NOT NULL AS enrollment_active,student.user_id AS student_user_id,
+  (e.student_id IS NOT NULL AND a.status='enrolled') AS enrollment_active,
   EXISTS (SELECT FROM fee_records legacy WHERE legacy.organization_id=a.organization_id AND legacy.application_id=a.id
     AND legacy.payment_id IS NULL AND legacy.amount_paise>0 AND NOT EXISTS (
       SELECT FROM legacy_fee_reconciliations reconciled WHERE reconciled.receipt_id=legacy.id)) AS legacy_receipts,
@@ -45,10 +48,14 @@ export function canPost(plan) {
   return Boolean(plan.collectible_at && !plan.closed_at && !plan.legacy_receipts && ['accepted','enrolled'].includes(plan.status));
 }
 
-function requireRead(ctx, plan) {
-  if (allows(ctx,'applications.own.read',plan)) return;
+async function requireRead(db,ctx,plan) {
+  if (allows(ctx,'applications.own.read',plan) || allows(ctx,'fees.own.read',plan) ||
+      await guardianCanRead(db,ctx,plan)) return;
   const permissions = capabilities(ctx);
-  if (!permissions.includes('accounts.read') && permissions.includes('applications.own.read')) throw missing(planType,plan.id);
+  if (!permissions.includes('accounts.read') &&
+      ['applications.own.read','fees.own.read','fees.linked.read'].some(permission => permissions.includes(permission))) {
+    throw missing(planType,plan.id);
+  }
   requireResourcePermission(ctx,'accounts.read',{ type:planType,id:plan.id,scope:plan });
 }
 
@@ -67,42 +74,30 @@ export async function feeDemands(db, id) {
   }));
 }
 
-const receiptListFields = `f.id,f.receipt_no,f.issued_on,f.amount_paise::text,p.id AS payment_id,p.received_on,
-  p.method,r.reversed_at`;
+const receiptListFields = `f.id,f.receipt_no,f.issued_on,p.amount_paise,p.id AS payment_id,p.received_on,p.method,r.reversed_at`;
 
 function receiptAmounts(row) {
   return { ...row,amount_paise:Number(row.amount_paise) };
 }
 
-async function receiptDetails(db, paymentId, staff) {
-  const row = await one(db,`SELECT ${receiptListFields},p.plan_id,a.application_no,o.name AS institution,
-    coalesce(c.amount_paise,0) AS credit_paise,
-    (SELECT jsonb_agg(jsonb_build_object('instalment_number',x.instalment_number,'amount_paise',x.amount_paise)
-      ORDER BY x.instalment_number) FROM fee_allocations x WHERE x.payment_id=p.id) AS allocations,
-    CASE WHEN $2 THEN p.verification_note END AS verification_note,
-    CASE WHEN $2 THEN r.reason END AS reversal_reason
-    FROM fee_records f JOIN fee_payments p ON p.id=f.payment_id JOIN applications a ON a.id=f.application_id
-    JOIN organizations o ON o.id=f.organization_id
-    LEFT JOIN fee_credits c ON c.payment_id=p.id LEFT JOIN fee_reversals r ON r.payment_id=p.id
-    WHERE p.id=$1`,[paymentId,staff]);
-  return { ...receiptAmounts(row),credit_paise:Number(row.credit_paise),allocations:row.allocations ?? [] };
-}
-
-async function issueReceipt(db, ctx, plan, payment, amount) {
+export async function issueReceipt(db, ctx, plan, payment, amount) {
   const year = Number(plan.today.slice(0,4));
   const next = await one(db,`UPDATE fee_receipt_counters SET last_number=last_number+1
     WHERE organization_id=$1 AND year=$2 RETURNING last_number`,[ctx.organizationId,year]);
   const counter = next ?? await one(db,`INSERT INTO fee_receipt_counters (organization_id,year,last_number)
     SELECT $1,$2,coalesce(max(substring(receipt_no from '[0-9]+$')::int),0)+1
-    FROM fee_records WHERE receipt_no ~ ('^RCT-'||$2::integer::text||'-[0-9]{1,9}$')
+    FROM fee_records WHERE organization_id=$1 AND receipt_no ~ ('^RCT-'||$2::integer::text||'-[0-9]{1,9}$')
     ON CONFLICT (organization_id,year) DO UPDATE SET last_number=fee_receipt_counters.last_number+1
     RETURNING last_number`,[ctx.organizationId,year]);
   const number = 'RCT-'+year+'-'+String(counter.last_number).padStart(4,'0');
-  await db.query(`INSERT INTO fee_records
+  return one(db,`INSERT INTO fee_records
     (organization_id,campus_id,department_id,application_id,payment_id,receipt_no,issued_on,amount_paise,created_by,updated_by)
-    VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$9)`,
+    VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$9) RETURNING id,receipt_no`,
   [ctx.organizationId,plan.campus_id,plan.department_id,plan.application_id,payment,number,plan.today,amount,ctx.actorId]);
-  return number;
+}
+
+export function lockLedger(db,paymentId,planIds) {
+  return db.query('SELECT lock_fee_ledger($1,$2)',[paymentId,planIds]);
 }
 
 export function distribute(demands, data) {
@@ -112,7 +107,7 @@ export function distribute(demands, data) {
   }
   let remaining = data.amount_paise;
   const allocations = [];
-  for (const row of target ? [target] : demands) {
+  for (const row of target ? [target] : [...demands].sort((a,b) => a.due_on.localeCompare(b.due_on) || a.number-b.number)) {
     const amount = Math.min(remaining,row.balance_paise);
     if (!amount) continue;
     allocations.push({ number:row.number,amount_paise:amount });
@@ -135,13 +130,13 @@ async function postPayment(db, ctx, req, settings, id) {
   plan = await findPlan(db,id);
   const identity = [ctx.organizationId,ctx.actorId,key];
   async function replay() {
-    const previous = await one(db,`SELECT id,request_digest FROM fee_payments
-      WHERE organization_id=$1 AND posted_by=$2 AND request_key=$3`,identity);
+    const previous = await one(db,`SELECT f.id,p.request_digest FROM fee_payments p JOIN fee_records f ON f.payment_id=p.id
+      WHERE p.organization_id=$1 AND p.posted_by=$2 AND p.request_key=$3`,identity);
     if (!previous) return null;
     if (!previous.request_digest.equals(fingerprint)) {
       throw new Problem(422,'IDEMPOTENCY_MISMATCH','This submission key already belongs to another payment.');
     }
-    return { receipt:await receiptDetails(db,previous.id,true),status:plan.status };
+    return { receipt:await receiptDetails(db,ctx,previous.id),status:await enrollmentState(db,app) };
   }
   const previous = await replay();
   if (previous) return previous;
@@ -150,6 +145,7 @@ async function postPayment(db, ctx, req, settings, id) {
   if (!canPost(plan)) throw new Problem(409,'PLAN_NOT_COLLECTIBLE','The accepted offer must have an open fee plan.');
   if (data.received_on>plan.today) throw new Problem(422,'FUTURE_PAYMENT','Use a payment date on or before today.',{ fields:{ received_on:'future_date' } });
 
+  await lockLedger(db,null,[id]);
   const demands = await feeDemands(db,id);
   const { allocations,credit } = distribute(demands,data);
   if (!demands.some(demand => demand.balance_paise>0)) {
@@ -165,29 +161,50 @@ async function postPayment(db, ctx, req, settings, id) {
     throw new Problem(409,'PAYMENT_REFERENCE_EXISTS','This payment reference has already been recorded for the selected method.',
       { fields:{ reference:'duplicate' } });
   }
-  const result = await finalizePosting(db,ctx,plan,app,payment.id,data.amount_paise,demands,allocations,credit);
-  return { http:201,body:result };
+  const receipt = await issueReceipt(db,ctx,plan,payment.id,data.amount_paise);
+  const status = await finalizePosting(db,ctx,plan,app,payment.id,receipt,demands,allocations,credit);
+  return { http:201,body:{ receipt:await receiptDetails(db,ctx,receipt.id),status } };
 }
 
-export async function postBankAllocation(db,ctx,settings,bank,plan,app,data,note) {
+export async function postBankAllocation(db,ctx,settings,bank,target,note,sharedReceipt) {
+  const { plan,app,entries } = target;
   if (!canPost(plan)) throw new Problem(409,'PLAN_NOT_COLLECTIBLE','Choose an accepted plan with reconciled, open fees.');
   const demands = await feeDemands(db,plan.id);
-  if (!demands.some(demand => demand.balance_paise>0)) {
-    throw new Problem(409,'PLAN_SETTLED','This fee plan is already fully paid.');
+  const available = demands.map(row => ({ ...row }));
+  const portions = new Map();
+  const ordered = [...entries].sort((a,b) => Number(Boolean(b.instalment_number))-Number(Boolean(a.instalment_number)));
+  for (const entry of ordered) {
+    if (entry.plan_version !== undefined) checkVersion(entry.plan_version,plan);
+    const balance = available.filter(row => !entry.instalment_number || row.number===entry.instalment_number)
+      .reduce((sum,row) => sum+row.balance_paise,0);
+    if (entry.amount_paise>balance) {
+      throw new Problem(422,'OVER_ALLOCATED','An allocation exceeds the outstanding instalment balance.');
+    }
+    for (const row of distribute(available,entry).allocations) {
+      available.find(demand => demand.number===row.number).balance_paise -= row.amount_paise;
+      portions.set(row.number,(portions.get(row.number) ?? 0)+row.amount_paise);
+    }
   }
-  const { allocations,credit } = distribute(demands,data);
+  const allocations = [...portions].map(([number,amount_paise]) => ({ number,amount_paise }));
+  const credit = target.credit ?? 0;
+  const amount = entries.reduce((sum,row) => sum+row.amount_paise,credit);
   const key = 'bank:' + bank.id + ':' + bank.version + ':' + plan.id;
   const fingerprint = keyedDigest(settings,'bank-ledger-posting',key);
   const payment = await one(db,`INSERT INTO fee_payments
     (organization_id,posted_by,request_key,plan_id,application_id,amount_paise,received_on,method,reference_digest,request_digest,verification_note)
     VALUES ($1,$2,$3,$4,$5,$6,$7,'bank_transfer',$8,$8,$9) RETURNING id`,
-  [ctx.organizationId,ctx.actorId,key,plan.id,plan.application_id,data.amount_paise,bank.value_date,fingerprint,note]);
+  [ctx.organizationId,ctx.actorId,key,plan.id,plan.application_id,amount,bank.value_date,fingerprint,note]);
   await db.query(`INSERT INTO bank_ledger_postings (organization_id,bank_payment_id,fee_payment_id,decision_version)
     VALUES ($1,$2,$3,$4)`,[ctx.organizationId,bank.id,payment.id,bank.version]);
-  return finalizePosting(db,ctx,plan,app,payment.id,data.amount_paise,demands,allocations,credit);
+  const receipt = sharedReceipt ?? await issueReceipt(db,ctx,plan,payment.id,Number(bank.amount_paise));
+  if (sharedReceipt) await db.query(`INSERT INTO fee_receipt_parts (organization_id,receipt_id,payment_id)
+    VALUES ($1,$2,$3)`,[ctx.organizationId,receipt.id,payment.id]);
+  await finalizePosting(db,ctx,plan,app,payment.id,receipt,demands,allocations,credit);
+  return receipt;
 }
 
-async function finalizePosting(db,ctx,plan,app,paymentId,amount,demands,allocations,credit) {
+async function finalizePosting(db,ctx,plan,app,paymentId,receipt,demands,allocations,credit) {
+  await lockLedger(db,paymentId,[plan.id]);
   await db.query(`INSERT INTO fee_allocations (organization_id,payment_id,plan_id,instalment_number,amount_paise)
     SELECT $1,$2,$3,x.number,x.amount_paise FROM jsonb_to_recordset($4) AS x(number smallint,amount_paise bigint)`,
   [ctx.organizationId,paymentId,plan.id,JSON.stringify(allocations)]);
@@ -195,53 +212,77 @@ async function finalizePosting(db,ctx,plan,app,paymentId,amount,demands,allocati
     await db.query('INSERT INTO fee_credits (organization_id,payment_id,plan_id,amount_paise) VALUES ($1,$2,$3,$4)',
       [ctx.organizationId,paymentId,plan.id,credit]);
   }
-  const receiptNo = await issueReceipt(db,ctx,plan,paymentId,amount);
   await db.query('UPDATE fee_plans SET ledger_version=ledger_version+1 WHERE id=$1',[plan.id]);
   await audit(db,ctx,'fee_payment.posted',planType,plan.id,{ changes:{
-    payment_id:paymentId,receipt_no:receiptNo,amount_paise:amount,allocations,credit_paise:credit
+    payment_id:paymentId,receipt_no:receipt.receipt_no,
+    amount_paise:allocations.reduce((sum,row) => sum+row.amount_paise,credit),allocations,credit_paise:credit
   } });
-
-  const before = demands[0].balance_paise;
-  const first = (await feeDemands(db,plan.id))[0].balance_paise;
-  if (before>0 && first===0) {
-    await publish(db,ctx,{ ...app,office:'admissions' },'first_instalment_paid',app.id,'first_instalment_paid:'+paymentId);
+  await publishFirstPayment(db,ctx,app,plan.id,demands,receipt,paymentId);
+  if (app.status==='accepted' && !await one(db,`SELECT application_id FROM seat_holds
+    WHERE application_id=$1 AND status='active' AND expires_at>clock_timestamp()`,[app.id])) {
+    await flagFinance(db,ctx,app.id,'late_payment');
+    return 'finance_review';
   }
-  const result = before>0
-    ? await completeAdmissionPayment(db,ctx,app,{ receiptNo,firstInstalmentBalancePaise:first })
-    : { status:app.status };
-  return { receipt:await receiptDetails(db,paymentId,true),status:result.status };
+  return enrollmentState(db,app);
 }
 
-async function reversePayment(db,ctx,req) {
-  const id = parse(uuid,req.params.id);
-  const data = parse(z.strictObject({ reason,confirm:z.literal(true) }),req.body);
-  const payment = await one(db,'SELECT id,plan_id,posted_by FROM fee_payments WHERE id=$1',[id]);
-  if (!payment) throw missing(paymentType,id);
-  let plan = await findPlan(db,payment.plan_id);
-  requireResourcePermission(ctx,'accounts.approve',{ type:paymentType,id,scope:plan });
-  if (await one(db,'SELECT bank_payment_id FROM bank_ledger_postings WHERE fee_payment_id=$1',[id])) {
-    throw new Problem(409,'BANK_REVERSAL_REQUIRED','Open the bank payment to reverse all receipts from this decision together.');
+async function publishFirstPayment(db,ctx,app,planId,demands,receipt,key) {
+  if (demands.find(row => row.number===1)?.balance_paise<=0) return;
+  const first = await one(db,'SELECT balance_paise FROM fee_demand_balances WHERE plan_id=$1 AND number=1',[planId]);
+  if (first && Number(first.balance_paise)===0) {
+    await publish(db,ctx,{ ...app,office:'admissions' },'first_instalment_paid',app.id,'first_instalment_paid:'+key,
+      { payload:{ receipt_id:receipt.id,plan_id:planId } });
   }
-  if (payment.posted_by===ctx.actorId) throw forbidden(paymentType,id,'SELF_APPROVAL');
-  await lockFinanceCampus(db,plan.campus_id);
-  await lockAdmissionForPayment(db,plan.application_id);
-  plan = await findPlan(db,payment.plan_id);
-  const previous = await one(db,'SELECT reversed_by,reason FROM fee_reversals WHERE payment_id=$1',[id]);
-  if (previous) {
-    if (previous.reversed_by===ctx.actorId && previous.reason===data.reason) return receiptDetails(db,id,true);
-    throw new Problem(409,'ALREADY_REVERSED','This payment has already been reversed.');
-  }
-  checkVersion(wantedVersion(req),plan);
-  await recordFeeReversal(db,ctx,payment,plan,data.reason);
-  return receiptDetails(db,id,true);
 }
 
-export async function recordFeeReversal(db,ctx,payment,plan,reason) {
-  await db.query(`INSERT INTO fee_reversals (organization_id,payment_id,posted_by,reversed_by,reason)
-    VALUES ($1,$2,$3,$4,$5)`,[ctx.organizationId,payment.id,payment.posted_by,ctx.actorId,reason]);
-  await db.query('UPDATE fee_plans SET ledger_version=ledger_version+1 WHERE id=$1',[plan.id]);
+export async function recordFeeReversal(db,ctx,payment,plan,reason,approvalId) {
+  await lockLedger(db,payment.id,[plan.id]);
+  await db.query(`INSERT INTO fee_reversals (organization_id,payment_id,posted_by,reversed_by,reason,approval_id)
+    VALUES ($1,$2,$3,$4,$5,$6)`,[ctx.organizationId,payment.id,payment.posted_by,ctx.actorId,reason,approvalId]);
   await flagFinance(db,ctx,plan.application_id,'payment_reversed');
-  await audit(db,ctx,'fee_payment.reversed',planType,plan.id,{ changes:{ payment_id:payment.id } });
+  await audit(db,ctx,'fee_payment.reversed',planType,plan.id,{ changes:{
+    payment_id:payment.id,approval_id:approvalId,communication:'staff_review'
+  } });
+}
+
+async function applyCredit(db,ctx,req,settings) {
+  const id = parse(uuid,req.params.id);
+  const source = parse(uuid,req.params.credit);
+  const data = parse(z.strictObject({
+    amount_paise:posting.shape.amount_paise,instalment_number:posting.shape.instalment_number,
+    verification_note:posting.shape.verification_note,confirm:z.literal(true)
+  }),req.body);
+  const version = wantedVersion(req);
+  let plan = await findPlan(db,id);
+  requireResourcePermission(ctx,'payments.allocate',{ type:planType,id,scope:plan });
+  return idempotent(db,ctx,req,settings,'fee.credit.apply:'+source,{ id,version,data },async () => {
+    await lockFinanceCampus(db,plan.campus_id);
+    const app = await lockAdmissionForPayment(db,plan.application_id);
+    plan = await findPlan(db,id);
+    checkVersion(version,plan);
+    if (!canPost(plan)) throw new Problem(409,'PLAN_NOT_COLLECTIBLE','Choose an open fee plan.');
+    await lockLedger(db,source,[id]);
+    const credit = await one(db,'SELECT balance_paise FROM fee_credit_balances WHERE payment_id=$1 AND plan_id=$2',[source,id]);
+    if (!credit) throw missing('fee_credit',source);
+    if (data.amount_paise>Number(credit.balance_paise)) {
+      throw new Problem(422,'OVER_ALLOCATED','The amount exceeds the available credit.');
+    }
+    const demands = await feeDemands(db,id);
+    const { allocations,credit:remaining } = distribute(demands,data);
+    if (remaining) throw new Problem(422,'OVER_ALLOCATED','The amount exceeds the outstanding instalment balance.');
+    const key = 'credit:'+source+':'+requestKey(req);
+    const fingerprint = keyedDigest(settings,'fee-credit-application',JSON.stringify([ctx.actorId,key]));
+    const payment = await one(db,`INSERT INTO fee_payments
+      (organization_id,posted_by,request_key,plan_id,application_id,amount_paise,received_on,method,reference_digest,request_digest,verification_note)
+      VALUES ($1,$2,$3,$4,$5,$6,$7,'credit',$8,$8,$9) RETURNING id`,
+    [ctx.organizationId,ctx.actorId,key,id,plan.application_id,data.amount_paise,plan.today,fingerprint,data.verification_note]);
+    await db.query(`INSERT INTO fee_credit_applications (organization_id,source_payment_id,payment_id,plan_id)
+      VALUES ($1,$2,$3,$4)`,[ctx.organizationId,source,payment.id,id]);
+    const receipt = await issueReceipt(db,ctx,plan,payment.id,data.amount_paise);
+    const status = await finalizePosting(db,ctx,plan,app,payment.id,receipt,demands,allocations,0);
+    await audit(db,ctx,'fee_credit.applied',planType,id,{ changes:{ source_payment_id:source,payment_id:payment.id,amount_paise:data.amount_paise } });
+    return { http:201,body:{ receipt:await receiptDetails(db,ctx,receipt.id),status } };
+  },{ permanent:true });
 }
 
 async function reconcileLegacy(db,ctx,req) {
@@ -267,6 +308,7 @@ async function reconcileLegacy(db,ctx,req) {
   }
   const amount = Number(record.amount_paise);
   if (!Number.isSafeInteger(amount)) throw new Problem(422,'UNSUPPORTED_AMOUNT','Verify this receipt amount in accounting before reconciling it.');
+  await lockLedger(db,null,[id]);
   const demands = await feeDemands(db,id);
   const { allocations,credit } = distribute(demands,{ ...data,amount_paise:amount });
   const saved = await one(db,`INSERT INTO legacy_fee_reconciliations
@@ -277,12 +319,7 @@ async function reconcileLegacy(db,ctx,req) {
     SELECT $1,$2,$3,x.number,x.amount_paise FROM jsonb_to_recordset($4) AS x(number smallint,amount_paise bigint)`,
   [ctx.organizationId,receiptId,id,JSON.stringify(allocations)]);
   await db.query('UPDATE fee_plans SET ledger_version=ledger_version+1 WHERE id=$1',[id]);
-  const first = (await feeDemands(db,id))[0].balance_paise;
-  const updated = await findPlan(db,id);
-  if (updated.collectible_at && !updated.closed_at && !updated.legacy_receipts && first===0 && app.status==='accepted') {
-    await publish(db,ctx,{ ...app,office:'admissions' },'first_instalment_paid',app.id,'first_instalment_paid:legacy:'+id);
-    await completeAdmissionPayment(db,ctx,app,{ receiptNo:record.receipt_no,firstInstalmentBalancePaise:first });
-  }
+  await publishFirstPayment(db,ctx,app,id,demands,record,'legacy:'+receiptId);
   await audit(db,ctx,'fee_receipt.reconciled',planType,id,{
     changes:{ receipt_id:receiptId,allocations,credit_paise:credit }
   });
@@ -291,12 +328,19 @@ async function reconcileLegacy(db,ctx,req) {
 
 export function feeLedgerRoutes(router,secure,settings) {
   router.get('/fee-plans',secure(async (db,ctx,req) => {
-    const scopes = requirePermissionScopes(ctx,'accounts.read',planType);
+    const access = capabilities(ctx);
+    const staff = access.includes('accounts.read');
+    const personal = access.includes('fees.own.read');
+    const guardian = access.includes('fees.linked.read');
+    const scopes = staff ? requirePermissionScopes(ctx,'accounts.read',planType) : '[]';
+    if (!staff && !personal && !guardian) throw forbidden(planType);
     const { limit=25,cursor,q='' } = parse(search,req.query);
-    const { rows } = await db.query(planSelect+` WHERE ${scopeSQL('a',1)} AND ($2::uuid IS NULL OR p.id>$2)
+    const { rows } = await db.query(planSelect+` WHERE (${scopeSQL('a',1)} OR ($5 AND student.user_id=$7) OR ($6 AND EXISTS (
+        SELECT FROM fee_guardian_access g WHERE g.plan_id=p.id AND g.guardian_id=$7 AND g.authorized_by=student.user_id
+      ))) AND ($2::uuid IS NULL OR p.id>$2)
       AND ($3='' OR strpos(lower(a.application_no),lower($3))>0 OR strpos(lower(a.full_name),lower($3))>0
         OR strpos(lower(student.student_no),lower($3))>0)
-      ORDER BY p.id LIMIT $4`,[scopes,cursor ?? null,q,limit+1]);
+      ORDER BY p.id LIMIT $4`,[scopes,cursor ?? null,q,limit+1,personal,guardian,ctx.actorId]);
     await audit(db,ctx,'fee_plan.list_read',planType,null,{ changes:{ count:Math.min(limit,rows.length) } });
     return paginate(rows.map(planIdentity),limit);
   }));
@@ -304,18 +348,18 @@ export function feeLedgerRoutes(router,secure,settings) {
   router.get('/fee-plans/:id',secure(async (db,ctx,req) => {
     const id = parse(uuid,req.params.id);
     let plan = await findPlan(db,id);
-    requireRead(ctx,plan);
+    await requireRead(db,ctx,plan);
     await db.query('SELECT id FROM applications WHERE id=$1 FOR SHARE',[plan.application_id]);
     plan = await findPlan(db,id);
-    requireRead(ctx,plan);
+    await requireRead(db,ctx,plan);
     const instalments = await feeDemands(db,id);
-    const credits = await one(db,`SELECT coalesce(sum(c.amount_paise),0) AS total FROM fee_credits c
-      LEFT JOIN fee_reversals r ON r.payment_id=c.payment_id WHERE c.plan_id=$1 AND r.payment_id IS NULL`,[id]);
+    const credits = await one(db,'SELECT coalesce(sum(balance_paise),0) AS total FROM fee_credit_balances WHERE plan_id=$1',[id]);
     const legacyCredit = await one(db,'SELECT coalesce(sum(credit_paise),0) AS total FROM legacy_fee_reconciliations WHERE plan_id=$1',[id]);
     const paid = instalments.reduce((sum,row) => sum+row.paid_paise,0);
     const depositPaid = instalments.reduce((sum,row) => sum+Math.max(0,row.deposit_paise-row.balance_paise),0);
     await audit(db,ctx,'fee_plan.read',planType,id);
-    return { ...planIdentity(plan),today:plan.today,terms:plan.terms,version:plan.version,instalments,
+    return { ...planIdentity(plan),enrollment_state:await enrollmentState(db,{ id:plan.application_id,status:plan.status }),
+      today:plan.today,terms:plan.terms,version:plan.version,instalments,
       paid_paise:paid,fee_income_paid_paise:paid-depositPaid,deposit_paid_paise:depositPaid,unapplied_credit_paise:Number(credits.total)+Number(legacyCredit.total),
       balance_paise:instalments.reduce((sum,row) => sum+row.balance_paise,0),
       can_post:canPost(plan) && allows(ctx,'payments.allocate',plan) };
@@ -323,30 +367,64 @@ export function feeLedgerRoutes(router,secure,settings) {
 
   router.get('/fee-plans/:id/receipts',secure(async (db,ctx,req) => {
     const plan = await findPlan(db,parse(uuid,req.params.id));
-    requireRead(ctx,plan);
+    await requireRead(db,ctx,plan);
     const { limit=15,cursor } = parse(page,req.query);
-    const { rows } = await db.query(`SELECT ${receiptListFields},(p.posted_by<>$4 AND r.payment_id IS NULL AND source_bank.bank_payment_id IS NULL) AS independently_reversible,source_bank.bank_payment_id
-      FROM fee_records f JOIN fee_payments p ON p.id=f.payment_id LEFT JOIN fee_reversals r ON r.payment_id=p.id
+    const { rows } = await db.query(`SELECT ${receiptListFields},source_bank.bank_payment_id,approval.id AS pending_approval_id,approval.version AS approval_version,approval.requester_id=$4 AS my_request
+      FROM fee_receipt_payments part JOIN fee_records f ON f.id=part.receipt_id
+      JOIN fee_payments p ON p.id=part.payment_id LEFT JOIN fee_reversals r ON r.payment_id=p.id
       LEFT JOIN bank_ledger_postings source_bank ON source_bank.fee_payment_id=p.id
+      LEFT JOIN approvals approval ON approval.fee_payment_id=p.id AND approval.status='pending'
       WHERE p.plan_id=$1 AND ($2::uuid IS NULL OR (f.created_at,f.id)<(
-        SELECT previous.created_at,previous.id FROM fee_records previous JOIN fee_payments source ON source.id=previous.payment_id
-        WHERE previous.id=$2 AND source.plan_id=$1))
+        SELECT previous.created_at,previous.id FROM fee_records previous JOIN fee_receipt_payments pp ON pp.receipt_id=previous.id
+        JOIN fee_payments source ON source.id=pp.payment_id WHERE previous.id=$2 AND source.plan_id=$1))
       ORDER BY f.created_at DESC,f.id DESC LIMIT $3`,[plan.id,cursor ?? null,limit+1,ctx.actorId]);
-    const approver = allows(ctx,'accounts.approve',plan);
-    return paginate(rows.map(({ independently_reversible,...row }) => ({
-      ...receiptAmounts(row),bank_payment_id:approver ? row.bank_payment_id : undefined,can_reverse:approver && independently_reversible
+    const requester = allows(ctx,'payment_adjustments.request',plan);
+    return paginate(rows.map(row => ({
+      ...receiptAmounts(row),my_request:requester && row.my_request,
+      approval_version:requester ? row.approval_version : undefined,bank_payment_id:requester ? row.bank_payment_id : undefined,
+      pending_approval_id:requester ? row.pending_approval_id : undefined,
+      can_request_reversal:requester && !row.reversed_at && !row.bank_payment_id && !row.pending_approval_id
     })),limit);
   }));
 
-  router.get('/fee-receipts/:id',secure(async (db,ctx,req) => {
-    const id = parse(uuid,req.params.id);
-    const row = await one(db,`SELECT p.id AS payment_id,p.plan_id FROM fee_records f JOIN fee_payments p ON p.id=f.payment_id
-      WHERE f.id=$1`,[id]);
-    if (!row) throw missing('fee_receipt',id);
-    const plan = await findPlan(db,row.plan_id);
-    requireRead(ctx,plan);
-    await audit(db,ctx,'fee_receipt.read',planType,plan.id,{ changes:{ receipt_id:id } });
-    return receiptDetails(db,row.payment_id,allows(ctx,'accounts.read',plan));
+  router.get('/fee-plans/:id/credits',secure(async (db,ctx,req) => {
+    const plan = await findPlan(db,parse(uuid,req.params.id));
+    await requireRead(db,ctx,plan);
+    const { limit=15,cursor } = parse(page,req.query);
+    const { rows } = await db.query(`SELECT c.payment_id AS id,c.received_on,c.amount_paise,c.balance_paise,c.reversed_at,
+      source.receipt_no AS source_receipt_no,
+      CASE WHEN EXISTS (SELECT FROM fee_receipt_payments part JOIN fee_payments p ON p.id=part.payment_id
+        WHERE part.receipt_id=source.id AND p.plan_id=c.plan_id) THEN source.id END AS receipt_id,
+      coalesce((SELECT jsonb_agg(jsonb_build_object('receipt_id',f.id,'receipt_no',f.receipt_no,'amount_paise',p.amount_paise,
+        'issued_on',f.issued_on,'reversed_at',r.reversed_at) ORDER BY f.created_at,f.id)
+        FROM fee_credit_applications a JOIN fee_payments p ON p.id=a.payment_id JOIN fee_records f ON f.payment_id=p.id
+        LEFT JOIN fee_reversals r ON r.payment_id=p.id WHERE a.source_payment_id=c.payment_id), '[]') AS applications
+      FROM fee_credit_balances c JOIN fee_receipt_payments source_part ON source_part.payment_id=c.payment_id
+      JOIN fee_records source ON source.id=source_part.receipt_id WHERE c.plan_id=$1 AND ($2::uuid IS NULL OR c.payment_id>$2)
+      ORDER BY c.payment_id LIMIT $3`,[plan.id,cursor ?? null,limit+1]);
+    await audit(db,ctx,'fee_credit.list_read',planType,plan.id);
+    return paginate(rows.map(row => ({ ...receiptAmounts(row),balance_paise:Number(row.balance_paise) })),limit);
+  }));
+  router.post('/fee-plans/:id/credits/:credit/applications',secure((db,ctx,req) => applyCredit(db,ctx,req,settings)));
+
+  router.put('/fee-plans/:id/guardian-access/:guardian',secure(async (db,ctx,req) => {
+    const plan = await findPlan(db,parse(uuid,req.params.id));
+    const guardian = parse(uuid,req.params.guardian);
+    const { authorized } = parse(z.strictObject({ authorized:z.boolean() }),req.body);
+    if (!plan.enrollment_active || !(allows(ctx,'fees.own.read',plan) || allows(ctx,'applications.own.read',plan))) {
+      throw forbidden(planType,plan.id);
+    }
+    if (authorized) {
+      const eligible = await one(db,`SELECT u.id FROM users u JOIN role_grants g ON g.user_id=u.id
+        WHERE u.id=$1 AND u.status='active' AND g.role='guardian' AND (g.ends_at IS NULL OR g.ends_at>clock_timestamp())`,[guardian]);
+      if (!eligible || guardian===ctx.actorId) throw missing('guardian',guardian);
+      await db.query(`INSERT INTO fee_guardian_access (organization_id,plan_id,guardian_id,authorized_by)
+        VALUES ($1,$2,$3,$4) ON CONFLICT DO NOTHING`,[ctx.organizationId,plan.id,guardian,ctx.actorId]);
+    } else {
+      await db.query('DELETE FROM fee_guardian_access WHERE plan_id=$1 AND guardian_id=$2',[plan.id,guardian]);
+    }
+    await audit(db,ctx,authorized ? 'fee_guardian.access_granted' : 'fee_guardian.access_revoked',planType,plan.id);
+    return { http:204 };
   }));
 
   router.get('/fee-plans/:id/legacy-receipts',secure(async (db,ctx,req) => {
@@ -363,5 +441,4 @@ export function feeLedgerRoutes(router,secure,settings) {
   router.post('/fee-plans/:id/legacy-receipts/:receipt/reconciliation',secure(reconcileLegacy));
 
   router.post('/fee-plans/:id/payments',secure((db,ctx,req) => postPayment(db,ctx,req,settings,parse(uuid,req.params.id))));
-  router.post('/fee-payments/:id/reversal',secure(reversePayment));
 }
