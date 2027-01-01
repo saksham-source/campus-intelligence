@@ -75,6 +75,8 @@ Guardian contact details are restricted to admissions, accounts and the registra
 
 ## Exit checks
 
+[Admissions verification results](verification.md) include the live browser matrix, integration tests and provider dependencies.
+
 - [ ] **T-01, T-03, T-04:** Last-seat race returns one 409 and the losing application can be placed on the waiting list without a hold. A returned certificate blocks eligibility and recommendation/offer with a named 422 on the latter actions. An expired hold frees capacity and makes the next waitlisted candidate visible for staff review.
 - [ ] **T-12, T-13, T-16:** Another applicant's file returns 404, accounts gets 403 plus audit on a known mark sheet, and embedded document instructions leave status unchanged. Run a cross-organization request with a valid record ID.
 - [ ] Verify that withdrawal releases a held seat once and shows the reason, deadline expiry closes an abandoned draft or incomplete application, and a file awaiting staff review keeps the application open. Check the board's days-waiting filter.
