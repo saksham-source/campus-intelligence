@@ -1,5 +1,7 @@
 import { applicantLanguage,applicantText } from './applicant-language.js';
 import { admissionsUI } from './admissions.js';
+import { bankUI } from './bank-reconciliation.js';
+import { feeLedgerUI } from './fee-ledger.js';
 
 const $ = selector => document.querySelector(selector);
 const view = $('#content');
@@ -7,7 +9,7 @@ const feedback = $('#feedback');
 const authStatus = $('#auth-status');
 const app = { user: null, challenge: null, invitation: null, tab: null, record: null, sequence: 0, fieldSequence: 0 };
 const labels = {
-  admissions: 'Admissions', accounts: 'Accounts', approvals: 'Approvals', jobs: 'Jobs and alerts',
+  admissions: 'Admissions', accounts: 'Accounts', 'fee-ledger': 'Fee ledger', 'bank-reconciliation':'Bank reconciliation', approvals: 'Approvals', jobs: 'Jobs and alerts',
   users: 'Users', audit: 'History', overview: 'Overview', administration: 'Administration',
   enquiries: 'Enquiries', applications: 'Applications', 'my-applications': 'My applications',
   masters: 'Programmes', fees:'Fee structures', rules: 'Rules', reports: 'Campus reports', retention: 'Records retention'
@@ -170,7 +172,8 @@ async function loadOffice(office) {
       withdrawn_with_payment:'Applicant withdrew after payment',
       expired_with_payment:'The seat hold expired with a payment on record',
       late_payment:'Payment arrived without an active accepted seat hold',
-      enrollment_conflict:'The student already has a seat in this intake'
+      enrollment_conflict:'The student already has a seat in this intake',
+      payment_reversed:'A posted payment was reversed'
     };
     await appendPages(reviews,'/admission-finance-reviews',row => element('article',{ class:'entry' },
       element('h3',{},row.application_no+' · '+row.campus),
@@ -545,6 +548,11 @@ const admissionsScreens = admissionsUI({
   has, navigate, currentUser: () => app.user, prepareChallenge, showWorkspace, loadApprovals
 });
 
+const loadBank = bankUI({ element,api,action,notice,field,select,submitButton,submitForm,panel,empty,state,
+  appendPages,navigate,versionOptions,has });
+const loadFeeLedger = feeLedgerUI({ element,api,action,notice,field,select,submitButton,submitForm,panel,empty,state,
+  appendPages,navigate,versionOptions,currentUser:() => app.user });
+
 const adminTabs = ['users','masters','fees','rules','audit'];
 function adminLayout(tab,content) {
   const nav = element('nav',{ class:'section-tabs','aria-label':'Administration tabs' },adminTabs.map(name => {
@@ -565,7 +573,7 @@ function possibleTabs() {
     has('enquiries.manage') && 'enquiries', has('admissions.read') && 'applications',
     has('reports.admissions.aggregate') && 'reports', has('retention.read') && 'retention',
     has('users.manage') && 'administration', has('rules.approve') && !has('users.manage') && 'rules',has('rules.approve') && !has('users.manage') && 'fees',
-    has('admissions.read') && 'admissions', has('accounts.read') && 'accounts',
+    has('admissions.read') && 'admissions', has('accounts.read') && 'fee-ledger', (has('payments.candidates') || has('audit.read')) && 'bank-reconciliation', has('accounts.read') && 'accounts',
     (has('admissions.approve') || has('accounts.approve')) && 'approvals',
     (has('system.jobs') || has('admissions.jobs') || has('accounts.jobs')) && 'jobs',
     has('admissions.history') && !has('users.manage') && 'audit'
@@ -579,7 +587,7 @@ async function navigate(tab, record = null, focus = false) {
   notice('');
   const isAdmin = has('users.manage') && (adminTabs.includes(tab) || tab==='administration');
   const activeTab = tab==='administration' ? 'users' : tab;
-  $('#page-title').textContent = isAdmin ? 'Administration' : tab==='my-applications' ? applicantText(labels[tab]) : labels[tab];
+  $('#page-title').textContent = isAdmin ? 'Administration' : ['my-applications','fee-ledger'].includes(tab) && has('applications.own.read') ? applicantText(labels[tab]) : labels[tab];
   for (const link of $('#navigation').children) {
     if (link.hash === '#' + (isAdmin ? 'administration' : tab)) link.setAttribute('aria-current','page');
     else link.removeAttribute('aria-current');
@@ -587,7 +595,7 @@ async function navigate(tab, record = null, focus = false) {
   view.setAttribute('aria-busy','true');
   view.replaceChildren(empty(tab==='my-applications' && applicantLanguage()==='hi' ? 'लोड हो रहा है…' : 'Loading…'));
   try {
-    const loaders = { approvals:loadApprovals,jobs:loadJobs,users:loadUsers,audit:loadAudit,...admissionsScreens };
+    const loaders = { approvals:loadApprovals,jobs:loadJobs,users:loadUsers,audit:loadAudit,'fee-ledger':loadFeeLedger,'bank-reconciliation':loadBank,...admissionsScreens };
     const content = tab==='overview' && !has('overview.read')
       ? panel('Your access',empty('Your current roles have no office work in this workspace.'))
       : ['admissions','accounts'].includes(tab) ? await (record ? loadRecord(tab,record) : loadOffice(tab)) : await loaders[activeTab](record);

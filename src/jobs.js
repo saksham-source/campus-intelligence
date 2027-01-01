@@ -9,12 +9,12 @@ const policies = {
   storage: { delays: [15, 60], recovery: 'Check private storage and scanning availability, then retry the original job.' },
   email: { delays: [30, 120, 300], recovery: 'Check delivery configuration and retry the same message. The portal copy remains available.' },
   payment_gateway: { delays: [30, 120, 450, 900, 2100], recovery: 'Check the provider’s status for the original order before retrying.' },
-  bank_statement: { delays: [], recovery: 'Correct the source statement and use the office’s import review.' },
+  bank_statement: { delays: [15, 60], recovery: 'Correct the source statement and use the office’s import review.' },
   accounting_journal: { delays: [], recovery: 'Confirm the journal number with Accounts before replaying the exchange.' },
   legacy_exchange: { delays: [], recovery: 'Review the source rows with Accounts before replaying the exchange.' }
 };
-const builtIn = { 'file.store': 'storage', 'file.delete': 'storage', 'record.approved': 'internal', 'record.corrected': 'internal', student_enrolled:'internal' };
-const terminalCodes = new Set(['FILE_REJECTED', 'FILE_UNAVAILABLE', 'ADAPTER_UNCONFIGURED', 'MANUAL_REVIEW']);
+const builtIn = { 'file.store': 'storage', 'file.delete': 'storage', 'record.approved': 'internal', 'record.corrected': 'internal', first_instalment_paid:'internal', student_enrolled:'internal' };
+const terminalCodes = new Set(['FILE_REJECTED', 'FILE_UNAVAILABLE', 'ADAPTER_UNCONFIGURED', 'MANUAL_REVIEW', 'BANK_SCOPE_CHANGED']);
 
 export class AdapterFailure extends Error {
   constructor(code) {
@@ -102,6 +102,10 @@ export function jobRoutes(router, secure) {
       if (!file) throw new Problem(409, 'JOB_NOT_RETRYABLE', 'This upload can no longer be retried.');
       await db.query(`UPDATE private_files SET status='pending',version=version+1,
         updated_at=clock_timestamp(),updated_by=$2 WHERE id=$1`, [file.id,ctx.actorId]);
+    }
+    if (reference.event_type === 'bank_statement'
+      && !await one(db,'SELECT import_id FROM bank_import_staging WHERE import_id=$1',[reference.object_id])) {
+      throw new Problem(409,'JOB_NOT_RETRYABLE','Upload the statement again to start a new job.');
     }
     const job = await one(db, `UPDATE jobs SET status='queued',attempts=0,available_at=clock_timestamp(),
       version=version+1,updated_at=clock_timestamp(),updated_by=$2

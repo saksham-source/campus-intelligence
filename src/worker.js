@@ -1,4 +1,5 @@
 import { setTimeout } from 'node:timers/promises';
+import { bankImportAdapter } from './bank-reconciliation.js';
 import { config } from './config.js';
 import { connect, verifyRuntimeRole } from './db.js';
 import { makeWorker } from './jobs.js';
@@ -18,9 +19,11 @@ try {
   const runOnce = makeWorker({
     pool, report, adapters: {
       ...storageAdapters(settings, storage),
+      bank_statement:bankImportAdapter(settings),
       // The approval event is available for later modules; the foundation has no downstream side effects.
       'record.approved': async () => {},
       'record.corrected': async () => {},
+      first_instalment_paid: async () => {},
       student_enrolled: async () => {}
     }
   });

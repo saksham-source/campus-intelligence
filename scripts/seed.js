@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { connect, one, transaction } from '../src/db.js';
 import { hashPassword } from '../src/security.js';
+import { seedBankDemo } from './seed-bank-demo.js';
 import { seedAdmissions } from './seed-admissions.js';
 
 const { MIGRATION_DATABASE_URL, DATABASE_CA, NODE_ENV, DEMO_PASSWORD, SECURITY_KEY } = process.env;
@@ -51,7 +52,7 @@ async function seedTenant(slug, name, campusNames, hash) {
         VALUES ($1,$2,$3,$4,'active',$5,$6,$6) RETURNING id`,
       [id,prefix + '@' + slug + '.example',displayName,hash,scope?.department ?? null,system]);
       await db.query(`INSERT INTO role_grants (organization_id,user_id,role,campus_id,department_id,created_by,updated_by)
-        VALUES ($1,$2,$3,$4,$5,$6,$6)`, [id,user.id,role,scope?.campus ?? null,scope?.department ?? null,system]);
+        VALUES ($1,$2,$3,$4,$5,$6,$6)`, [id,user.id,role,scope?.campus ?? null,role==='accounts' ? null : scope?.department ?? null,system]);
       seeded.set(prefix, user.id);
     }
     for (const [title, office, scope, owner, status] of [
@@ -70,7 +71,11 @@ try {
   const hash = await hashPassword(DEMO_PASSWORD);
   await seedTenant('malwa', 'Malwa Institute', ['Main Campus','East Campus'], hash);
   await seedTenant('riverdale', 'Riverdale Training Institute', ['Central Campus'], hash);
-  for (const slug of ['malwa','riverdale']) await seedAdmissions(pool,slug,Buffer.from(SECURITY_KEY,'base64'));
+  const securityKey = Buffer.from(SECURITY_KEY,'base64');
+  for (const slug of ['malwa','riverdale']) {
+    await seedAdmissions(pool,slug,securityKey);
+    await seedBankDemo(pool,slug,securityKey);
+  }
   console.log('Synthetic organizations available: malwa and riverdale.');
 } finally {
   await pool.end();

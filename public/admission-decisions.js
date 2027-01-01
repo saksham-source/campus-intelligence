@@ -127,6 +127,9 @@ export function admissionDecisionUI(ui) {
     if (app.anonymized) return null;
     const t = own ? applicantText : value=>value;
     const offer = app.offer ? offerTerms(app,t) : null;
+    if (own && offer && app.offer.fee_plan.collectible_at) {
+      offer.append(action(t('View fee ledger'),() => navigate('fee-ledger',app.offer.fee_plan.id,true)));
+    }
     const accept = own && app.status === 'offered' && app.offer?.hold_active && has('applications.own.accept');
     if (accept) {
       const form = el('form',{},checkbox(t('I accept this offer and the fee terms'),'confirm',true),submitButton(t('Accept offer')));

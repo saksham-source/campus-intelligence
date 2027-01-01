@@ -8,6 +8,8 @@ import { applicationRoutes } from './applications.js';
 import { documentRoutes, documentView } from './application-documents.js';
 import { campusMasterRoutes } from './campus-masters.js';
 import { documentAssistanceRoutes } from './document-assistance.js';
+import { bankRoutes } from './bank-reconciliation.js';
+import { feeLedgerRoutes } from './fee-ledger.js';
 import { admissionsWorkspaceRoutes } from './admissions-workspace.js';
 import { campusReportRoutes, overviewRoutes } from './campus-reports.js';
 import { enquiryRoutes } from './enquiries.js';
@@ -51,7 +53,7 @@ function checkedHealth(pool, storage) {
   };
 }
 
-export function createApp({ pool, settings, storage, report = () => {}, register }) {
+export function createApp({ pool, settings, storage, report = () => {}, register, scanBankStatement }) {
   const app = express();
   const health = checkedHealth(pool, storage);
   const api = express.Router();
@@ -101,6 +103,8 @@ export function createApp({ pool, settings, storage, report = () => {}, register
   admissionsWorkspaceRoutes(api, secure);
   applicationRoutes(api, secure, settings, documentView);
   admissionDecisionRoutes(api, secure, settings);
+  feeLedgerRoutes(api, secure, settings);
+  bankRoutes(api, secure, settings, rawFiles, scanBankStatement);
   documentRoutes(api, secure, settings, storage, rawFiles);
   documentAssistanceRoutes(api, secure, settings, storage);
   campusReportRoutes(api, secure);

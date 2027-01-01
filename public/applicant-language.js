@@ -43,6 +43,7 @@ const hindi = {
   'Reply and payment deadline':'जवाब और भुगतान की अंतिम तारीख', 'Seat hold':'आरक्षित सीट',
   'Fee head':'शुल्क का प्रकार', 'Approved amount':'स्वीकृत राशि', 'Instalment':'किस्त', 'Due on':'अंतिम तारीख', 'Amount':'राशि',
   'I accept this offer and the fee terms':'मुझे यह प्रवेश प्रस्ताव और शुल्क की शर्तें मंज़ूर हैं',
+  'Fee ledger':'शुल्क खाता', 'View fee ledger':'शुल्क खाता देखें',
   'Accept offer':'प्रस्ताव स्वीकार करें', 'Offer accepted.':'प्रस्ताव स्वीकार हो गया।',
   'Withdrawal':'आवेदन वापस लेना', 'Withdraw application':'आवेदन वापस लें', 'Why are you withdrawing?':'आवेदन वापस लेने का कारण',
   'I confirm that I want to close this application':'मैं यह आवेदन बंद करना चाहता/चाहती हूँ',

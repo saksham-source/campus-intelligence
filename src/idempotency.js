@@ -2,11 +2,16 @@ import { one } from './db.js';
 import { Problem } from './errors.js';
 import { keyedDigest } from './security.js';
 
-export async function idempotent(db, ctx, req, settings, action, data, work) {
+export function requestKey(req) {
   const key = req.get('Idempotency-Key');
   if (!key || !/^[A-Za-z0-9_-]{8,128}$/.test(key)) {
     throw new Problem(400, 'IDEMPOTENCY_KEY_REQUIRED', 'Send an Idempotency-Key of 8–128 letters, digits, underscores or hyphens.');
   }
+  return key;
+}
+
+export async function idempotent(db, ctx, req, settings, action, data, work) {
+  const key = requestKey(req);
   const bodyHash = keyedDigest(settings, 'idempotency', JSON.stringify(data));
   const identity = [ctx.organizationId, ctx.actorId, action, key];
   const entry = await one(db, `INSERT INTO idempotency_results

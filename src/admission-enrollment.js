@@ -4,6 +4,10 @@ import { one } from './db.js';
 import { missing } from './errors.js';
 import { publish } from './jobs.js';
 
+export async function lockFinanceCampus(db, campusId) {
+  await db.query("SELECT pg_advisory_xact_lock(hashtextextended('finance-campus:'||$1::text,0))",[campusId]);
+}
+
 // Finance takes this lock before adding allocations or a receipt linked to an application.
 // It serializes ledger posting with withdrawal, expiry and the eventual conversion of the hold.
 export async function lockAdmissionForPayment(db, applicationId) {

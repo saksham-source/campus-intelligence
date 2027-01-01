@@ -85,7 +85,7 @@ export function createStorage(settings) {
   };
 }
 
-function scanBytes(settings, bytes) {
+export function scanBytes(settings, bytes) {
   if (!settings.CLAMD_HOST) throw new AdapterFailure('ADAPTER_UNCONFIGURED');
   return new Promise((resolve, reject) => {
     const socket = socketConnect({ host: settings.CLAMD_HOST, port: settings.CLAMD_PORT });

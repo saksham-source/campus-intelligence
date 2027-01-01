@@ -10,6 +10,14 @@
 - Tuition ₹48,000 + lab ₹9,000 + exam ₹3,000 + refundable library deposit ₹2,000 = ₹62,000. The 10% tuition scholarship deducts ₹4,800, leaving **₹57,200**. The **50% / 25% / 25%** instalments are **₹28,600**, **₹14,300**, **₹14,300**, due December 12, 2026, April 1, 2027 and July 1, 2027 in the PRD fixture. Round the first instalments to whole rupees and put any remainder in the final one. Track the deposit separately from income.
 - Represent finance amounts in integer paise. Keep fee demand, payment, allocation, receipt, credit and reversal distinct. Calculate balance from allocations and reversals. The demo balance after the first instalment is **₹28,600**.
 
+### Fee ledger walkthrough
+
+Run `npm run migrate` before starting the app. In **Fee ledger**, find the application by number or name. The offer's terms and instalments are visible before acceptance. Once the applicant accepts, an Accounts officer can record a verified payment, review its proposed allocation and excess credit, and issue the receipt. The Accounts grant must cover the application campus and department. A campus-wide Accounts grant covers every department on that campus.
+
+For the DCA fixture, apply ₹28,600 to the first instalment. Confirm that the ledger shows **₹28,600 outstanding**, **₹27,600 in fee income collected** and **₹1,000 of the ₹2,000 refundable deposit collected**. The deposit is spread across the three demands. Partial payments within each demand cover fee income first. The ledger stays linked to the same application and student once the Section B hold is used. The applicant can open the same ledger from the accepted offer. Choose **View receipt** to print the original receipt or save it as a PDF via the browser.
+
+A finance head who did not post the payment can reverse it with a reason. The receipt and original payment stay in the history, the affected instalments and any credit are recalculated, and Accounts gets a review flag. Plans with older, unallocated receipts show provisional balances and require reconciliation before new payments can be posted. A finance head can verify and reconcile them from **Earlier receipts**. The original receipt number and amount remain in history.
+
 ## 2. Bank import and explainable matching
 
 1. Accounts uploads an invented CSV against a bank account. Content-check and scan the file, apply the 10 MB limit, require a bank reference, reject future value dates, require positive credit amounts and allow optional narration up to 200 characters. Verify opening balance + credits − debits = closing balance before committing. Return `422 BAD_ROW` with row numbers or `422 TOTAL_MISMATCH` with the difference and leave the whole file unapplied. Store bank references with field-level protection and mask the reference and narration in logs. Use manual CSV downloads without bank sign-in integration.
@@ -17,6 +25,15 @@
 3. Score candidate open instalments with a pure, versioned rule. Give 40 points for the exact open instalment amount or 15 if the amount equals total due instead, 30 for an application/student identifier in narration, up to 20 for payer similarity to student or guardian and 10 inside a seven-day due-date window. Recognize an exact gateway reference from the Phase 2 sandbox. Normalization should handle initials and common narration noise consistently.
 4. Auto-allocate only at **90 or above with no second candidate within 15 points**. Save the score, reason breakdown and formula version. For Riya, Rahul and Kavita the ambiguous ₹28,600 line yields **68, 59, 50**. Riya's 68 is 40 amount + 0 reference + 18 name + 10 date. The import leaves it in the queue. A separate line with application reference and sufficient evidence exercises the automatic path.
 5. Accounts can confirm a candidate, search and pick a different student, split, ask a guardian or mark a line as non-fee income. Store the verification note with the decision.
+
+### Run the bank demo
+
+Run `npm run migrate` and `npm run seed`. Start the web process and worker with the same field keys. Configure the app's private ClamAV endpoint for statement uploads. The seed provisions a synthetic collection account per campus. For an existing installation, provision accounts with the correct campus and department scope and verify the Accounts role grants before importing.
+
+1. Open **Bank reconciliation**, select the Main Campus demo account and download the invented example. Enter `0` as the opening balance and `59600` as the closing balance. CSV columns are `value_date,reference,payer,narration,credit,debit`. Use UTF-8, dates in `YYYY-MM-DD`, plain decimal rupees, and one credit or debit per row. Row numbers include the header. A total mismatch reports calculated closing minus declared closing in paise.
+2. The report shows two new credits, one automatic match and one queued credit. Review the ₹28,600 payment to see the three candidates and their score breakdown. The ₹31,000 payment includes Arjun's application identifier and pays the first open instalment. On a fresh seed, the exact synthetic gateway reference `DEMO-GATEWAY-3100` can supply the reference evidence instead. Automatic matches record the rule decision and issue the receipt in the same transaction.
+3. Upload the same file with **Run in background** selected. Both rows should link to their original payments. Open an appearance from the import report or payment history to follow the cross-link. Files of 250 rows or more always go to the worker. See the validated row count, job status and final counts on the report.
+4. For the scripted guardian call, sign in as synthetic applicant `9000000191`, open the accepted Riya bank fixture and authorize a synthetic contact in the ledger. As Accounts, use **Ask guardian** and open the assigned follow-up to check current authorization. Use the sample payment's last four digits `4101` when recording a verified outcome. The payment returns to the queue for a separate allocation decision.
 
 ### Payment state transitions
 
@@ -65,10 +82,10 @@ Each payment has one current state. Preserve transitions and actor/decision evid
 
 ## Exit checks
 
-- [ ] **T-02:** Fee plan totals ₹57,200 and matches all three due amounts.
-- [ ] **T-05, T-06:** Candidates score 68/59/50 without auto-matching. A repeated statement creates no new payment.
+- [x] **T-02:** Fee plan totals ₹57,200 and matches all three due amounts.
+- [x] **T-05, T-06:** Candidates score 68/59/50 without auto-matching. A repeated statement creates no new payment.
 - [ ] **T-07:** A real request through the approval service returns 403 and writes audit when the requester self-approves.
-- [ ] **T-20, T-21:** Wrong balance imports zero rows and reports ₹1,200 difference. Over-allocation returns 422 and writes no allocation.
+- [x] **T-20, T-21:** Wrong balance imports zero rows and reports ₹1,200 difference. Over-allocation returns 422 and writes no allocation.
 - [ ] Run the §5.5 two-document integration fixture and the full case-study fixture. From Phase 1's offer, accept and match the full first instalment. Verify receipt, Section B membership and durable `student_enrolled`. Retrying creates no extra receipt, student or consumed seat.
 - [ ] Verify two partial payments can settle one instalment, a valid split can pay two children, the strong reference auto-matches with its recorded reason, and a competing candidate inside the 15-point margin keeps the payment in review. Verify a reversal reopens the instalment and can return a correctable payment to the queue.
 - [ ] Record a simulated guardian follow-up. Verify the line leaves the active queue, shows its owner and due time, and returns with the outcome before Accounts confirms the match.
