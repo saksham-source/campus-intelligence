@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import { audit } from './audit.js';
 import { reveal } from './admissions-fields.js';
-import { lockAdmissionForPayment, lockFinanceCampus } from './admission-enrollment.js';
+import { enrollmentState, lockAdmissionForPayment, lockFinanceCampus } from './admission-enrollment.js';
 import { automaticCandidate, formulaVersion, possibleAutomaticReference, referenceTokens, scoreCandidates } from './bank-matching.js';
 import { maxCredit, parseStatement, statementMoney } from './bank-statement.js';
 import { one } from './db.js';
@@ -25,7 +25,16 @@ const bankQuery = z.strictObject({
   background:z.enum(['true','false']).optional()
 });
 const lists = page.extend({ account_id:uuid.optional() });
-const queue = lists.extend({ state:z.enum(['in_queue','waiting_for_guardian','receipted','not_a_fee','reversed']).optional() });
+const queueDate = z.iso.date().refine(value => value>='0001-01-01');
+const queueInteger = max => z.string().regex(/^\d{1,12}$/).transform(Number).pipe(z.number().int().min(0).max(max));
+const queue = lists.extend({
+  state:z.enum(['in_queue','waiting_for_guardian','receipted','not_a_fee','reversed']).optional(),
+  from:queueDate.optional(),to:queueDate.optional(),
+  min_amount_paise:queueInteger(maxCredit).optional(),
+  max_amount_paise:queueInteger(maxCredit).optional(),
+  min_age_days:queueInteger(3650000).optional(),
+  min_score:queueInteger(100).optional()
+});
 const allocation = z.strictObject({
   plan_id:uuid, amount_paise:z.number().int().min(1).max(maxCredit),
   instalment_number:z.number().int().min(1).max(12).optional(),
@@ -182,7 +191,13 @@ async function applyAllocations(db, ctx, settings, bank, targets, actorKind, evi
   await audit(db,ctx,'bank_payment.receipted',paymentType,bank.id,{
     changes:{ receipt_id:receipt.id,actor_kind:actorKind,unapplied_paise:unapplied }
   });
-  return { payment:paymentView(updated),receipts:[actorKind==='accounts' ? await receiptDetails(db,ctx,receipt.id) : receipt] };
+  if (actorKind==='system_rule') return { payment:paymentView(updated),receipts:[receipt] };
+  const enrollments = [];
+  for (const { plan,app } of targets) enrollments.push({
+    plan_id:plan.id,application_id:app.id,student_id:plan.student_id,status:await enrollmentState(db,app)
+  });
+  return { payment:paymentView(updated),receipts:[await receiptDetails(db,ctx,receipt.id)],enrollments };
+
 }
 
 function* batches(rows, size = 500) {
@@ -386,7 +401,7 @@ async function chooseTargets(db, ctx, bank, allocations, capability) {
 
 }
 
-async function allocatePayment(db, ctx, req, settings) {
+async function allocatePayment(db, ctx, req, settings, receiptDate) {
   const data = parse(allocationDecision,req.body);
   const id = parse(uuid,req.params.id);
   const bank = await getBankPayment(db,id);
@@ -406,6 +421,9 @@ async function allocatePayment(db, ctx, req, settings) {
     }
     const targets = await chooseTargets(db,ctx,current,data.allocations,'payments.allocate');
     for (const target of targets) checkVersion(versions.get(target.plan.id),target.plan);
+    if (receiptDate) {
+      for (const target of targets) target.plan.today = receiptDate(target.plan) ?? target.plan.today;
+    }
     if (targets.length===1) targets[0].credit = Number(current.amount_paise)-allocated;
     const source = { ...openSource(settings,current),organization_id:current.organization_id,
       value_date:current.value_date,amount_paise:Number(current.amount_paise) };
@@ -554,7 +572,7 @@ function displayCandidates(ranked) {
   }));
 }
 
-export function bankRoutes(router, secure, settings, rawParser, scan = bytes => scanBytes(settings,bytes)) {
+export function bankRoutes(router, secure, settings, rawParser, scan = bytes => scanBytes(settings,bytes), receiptDate) {
   router.get('/bank-accounts',secure(async (db,ctx) => {
     const scope = bankScopes(ctx,readCapability,'bank_account');
     const { rows } = await db.query(`SELECT a.id,a.name,a.active,a.organization_id,a.campus_id,a.department_id,c.name AS campus,
@@ -606,33 +624,68 @@ export function bankRoutes(router, secure, settings, rawParser, scan = bytes => 
 
   router.get('/payments',secure(async (db,ctx,req) => {
     const scope = bankScopes(ctx,readCapability,paymentType);
-    const { account_id,limit=25,cursor,state='in_queue' } = parse(queue,req.query);
-    const { rows } = await db.query(`SELECT p.*,${accountColumns} FROM bank_payments p JOIN bank_accounts a ON a.id=p.account_id
+    const { account_id,limit=25,cursor,state='in_queue',from,to,min_amount_paise,max_amount_paise,min_age_days,min_score } =
+      parse(queue,req.query);
+    if (from && to && from>to || min_amount_paise!==undefined && max_amount_paise!==undefined && min_amount_paise>max_amount_paise) {
+      throw new Problem(422,'INVALID_QUEUE_FILTER','Check the order of the date and amount limits.');
+    }
+    const { rows } = await db.query(`WITH filtered AS MATERIALIZED (
+      SELECT p.id,p.state,p.version,p.value_date,p.amount_paise,p.created_at,p.original_import_id,${accountColumns},
+        coalesce((ev.evidence #>> '{candidates,0,score}')::integer,0) AS score,
+        (statement_timestamp() AT TIME ZONE o.timezone)::date-p.value_date AS age_days
+      FROM bank_payments p JOIN bank_accounts a ON a.id=p.account_id JOIN organizations o ON o.id=p.organization_id
+      LEFT JOIN bank_payment_events ev ON ev.organization_id=p.organization_id AND ev.payment_id=p.id AND ev.version=2
       WHERE ${scopeSQL('a',1)} AND p.state=$2 AND ($3::uuid IS NULL OR a.id=$3)
-        AND ($4::uuid IS NULL OR (p.created_at,p.id)<(SELECT created_at,id FROM bank_payments WHERE id=$4))
-      ORDER BY p.created_at DESC,p.id DESC LIMIT $5`,[scope,state,account_id ?? null,cursor ?? null,limit+1]);
-    return paginate(rows.map(paymentView),limit);
+        AND ($6::date IS NULL OR p.value_date>=$6) AND ($7::date IS NULL OR p.value_date<=$7)
+        AND ($8::bigint IS NULL OR p.amount_paise>=$8) AND ($9::bigint IS NULL OR p.amount_paise<=$9)
+        AND ($10::int IS NULL OR p.value_date<=(statement_timestamp() AT TIME ZONE o.timezone)::date-$10)
+        AND ($11::int IS NULL OR coalesce((ev.evidence #>> '{candidates,0,score}')::integer,0)>=$11)
+      ), totals AS (
+        SELECT count(*)::int AS payment_count,coalesce(sum(amount_paise),0)::text AS total_amount_paise FROM filtered
+      )
+      SELECT f.*,t.payment_count,t.total_amount_paise FROM totals t LEFT JOIN LATERAL (
+        SELECT * FROM filtered p WHERE $4::uuid IS NULL OR (p.created_at,p.id)<
+          (SELECT previous.created_at,previous.id FROM bank_payments previous
+            JOIN bank_accounts a ON a.id=previous.account_id WHERE previous.id=$4 AND ${scopeSQL('a',1)})
+        ORDER BY p.created_at DESC,p.id DESC LIMIT $5
+      ) f ON true ORDER BY f.created_at DESC,f.id DESC`,
+    [scope,state,account_id ?? null,cursor ?? null,limit+1,from ?? null,to ?? null,min_amount_paise ?? null,max_amount_paise ?? null,
+      min_age_days ?? null,min_score ?? null]);
+    return { ...paginate(rows.filter(row => row.id).map(paymentView),limit),
+      count:rows[0].payment_count,total_amount_paise:rows[0].total_amount_paise };
   }));
   router.get('/payments/:id',secure(async (db,ctx,req) => {
     const bank = await getBankPayment(db,parse(uuid,req.params.id));
     bankAccess(ctx,readCapability,bank,paymentType,bank.id);
     const staff = allows(ctx,readCapability,bank);
+    const canAllocate = allows(ctx,'payments.allocate',bank);
+    const source = staff ? openSource(settings,bank) : null;
     const events = await db.query(`SELECT e.version,e.actor_id,e.actor_kind,e.from_state,e.to_state,e.occurred_at,u.name AS actor_name,
       CASE WHEN $2 THEN e.evidence ELSE e.evidence - ARRAY['verification_note','reason'] END AS evidence
       FROM bank_payment_events e JOIN users u ON u.id=e.actor_id WHERE e.payment_id=$1 ORDER BY e.version`,[bank.id,staff]);
     const receipts = await db.query(`SELECT f.id,f.receipt_no,f.amount_paise,p.plan_id,(r.payment_id IS NOT NULL) AS reversed
       FROM bank_ledger_postings l JOIN fee_payments p ON p.id=l.fee_payment_id JOIN fee_records f ON f.payment_id=p.id
       LEFT JOIN fee_reversals r ON r.payment_id=p.id WHERE l.bank_payment_id=$1 ORDER BY l.decision_version,f.receipt_no`,[bank.id]);
+    const links = staff ? (await db.query(`SELECT DISTINCT p.plan_id,app.id AS application_id,app.status,app.application_no,e.student_id,
+      app.organization_id,app.campus_id,app.department_id FROM bank_ledger_postings l JOIN fee_payments p ON p.id=l.fee_payment_id
+      JOIN applications app ON app.id=p.application_id LEFT JOIN section_enrollments e ON e.application_id=app.id
+      LEFT JOIN fee_reversals r ON r.payment_id=p.id WHERE l.bank_payment_id=$1 AND r.payment_id IS NULL`,[bank.id])).rows : [];
+    const enrollments = [];
+    for (const link of links) if (allows(ctx,'accounts.read',link)) enrollments.push({
+      plan_id:link.plan_id,application_id:link.application_id,student_id:link.student_id,application_no:link.application_no,
+      status:await enrollmentState(db,{ id:link.application_id,status:link.status })
+    });
     const remainder = staff && bank.state==='receipted' ? await bankRemainder(db,bank) : null;
     const approval = staff && await one(db,"SELECT id,version,requester_id=$2 AS my_request FROM approvals WHERE bank_payment_id=$1 AND status='pending'",[bank.id,ctx.actorId]);
     const followup = bank.state==='waiting_for_guardian' && await one(db,`SELECT plan_id,due_at,
       assigned_to=$3 AS assigned_to_me FROM bank_guardian_followups WHERE payment_id=$1 AND decision_version=$2`,
     [bank.id,bank.version,ctx.actorId]);
     await audit(db,ctx,'bank_payment.read',paymentType,bank.id);
-    return { ...paymentView(bank),payer:staff ? openSource(settings,bank).payer : undefined,
-      events:events.rows,receipts:receipts.rows,followup:followup || null,
+    return { ...paymentView(bank),payer:source?.payer,
+      ...(canAllocate && { reference:'•••• '+source.reference.slice(-4),narration:source.narration }),
+      events:events.rows,receipts:receipts.rows,enrollments,followup:followup || null,
       unapplied_paise:Number(remainder?.amount_paise ?? 0),beneficiary_plan_id:remainder?.beneficiary_plan_id,
-      pending_approval_id:approval?.id,approval_version:approval?.version,my_request:approval?.my_request,can_allocate:allows(ctx,'payments.allocate',bank),
+      pending_approval_id:approval?.id,approval_version:approval?.version,my_request:approval?.my_request,can_allocate:canAllocate,
       can_request_reversal:allows(ctx,'payment_adjustments.request',bank) && !approval,
       can_follow_up:allows(ctx,'accounts.guardian_contact',bank) };
   }));
@@ -661,7 +714,7 @@ export function bankRoutes(router, secure, settings, rawParser, scan = bytes => 
     await audit(db,ctx,'bank_payment.candidates_read',paymentType,bank.id);
     return { formula_version:formulaVersion,items:displayCandidates(ranked.slice(0,q ? 40 : 20)) };
   }));
-  router.post('/payments/:id/allocations',secure((db,ctx,req) => allocatePayment(db,ctx,req,settings)));
+  router.post('/payments/:id/allocations',secure((db,ctx,req) => allocatePayment(db,ctx,req,settings,receiptDate)));
   router.post('/payments/:id/not-a-fee',secure(async (db,ctx,req) => {
     const data = parse(z.strictObject({ reason,confirm:z.literal(true) }),req.body);
     const bank = await changePayment(db,ctx,req,'payments.allocate',['in_queue']);

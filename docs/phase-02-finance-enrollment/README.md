@@ -72,6 +72,36 @@ Each payment has one current state. Preserve transitions and actor/decision evid
 - Wire `POST /api/v1/bank-statements`, `GET /api/v1/payments/{payment_id}/candidates`, `POST /api/v1/payments/{payment_id}/allocations`, `GET /api/v1/reports/collection`, and the shared approval and job endpoints. Use a stable allocation idempotency key so retries return the original receipt.
 - Build the §16.1 bank statement generator with the documented controls for line count, reference rate, name variation, repeat lines and wrong totals. Give the matcher the statement and ordinary ledger inputs only. Keep `truth.csv` in the evaluation process, outside matcher imports, jobs and model inputs. After scoring, compare the match results with the truth file to count correct, incorrect and unresolved lines. Include valid and wrong-total statements, duplicate references, weak and strong references, splits and excess credit. Replay the case-study line `UPI-SANJAY K VERMA-COLLEGE FEE`, reference `634412098871`, on December 10, 2026, and receipt `RCT-2026-1129`. Use the [generator settings](../prd-coverage.md#integration-contracts).
 
+### Finance workspace walkthrough
+
+- Open **Bank reconciliation** as Accounts. Filter by value date, amount, age or the saved import score. The amount and count cover every payment matching the filters. Focus a bank row and use ↑ or ↓ to move and Enter to open it. Review the evidence, choose the instalments and confirm the verification note. The workspace opens the next queued payment and keeps a link to the receipt.
+- Open **Finance approvals** to track refunds, waivers and reversals. An Accounts officer chooses an independent finance head when sending a request. The finance head records a decision in the same workspace or the shared Approvals inbox. An approved waiver reduces the selected demand. An approved reversal restores balances while preserving the original receipt. For refunds, Finance returns the money through the original route when available and records the cleared settlement reference. The ledger applies the refund to unused credit first and then the latest allocated instalments.
+- **Collections** shows outstanding collectible balances, net receipts and unmatched bank credits for the selected location. The registrar can read these aggregates and the permitted, redacted finance history. Admissions can open the student record after enrollment. A timetable coordinator can track the section handoff and record a scheduling finding, which appears on the admissions student record.
+- **Accounting journals** exports daily net receipts by fee head in INR. The journal uses local issue dates and local execution dates for reversals and refunds. Amounts apply to tuition net of scholarship, lab, exam and other fees in that order, with each instalment’s refundable deposit tracked separately. Credit stays in the unapplied-credit head until it is used or returned. Use the numbered CSV filename as the manual handoff reference. Record that number in the accounting system and use the saved download when the same journal is needed again.
+
+### Generate and evaluate statements
+
+Generate the §16.1 example and its wrong-total upload envelope.
+
+```sh
+node scripts/bank-fixtures/generate.js --output /tmp/campus-bank-case \
+  --lines 214 --with_reference_percent 45 --name_variation high --repeat_lines 20 --wrong_total
+```
+
+The line count includes repeats. The reference percentage applies to invented lines after the fixed case-study line. Each repeat keeps its original bank reference. High name variation includes initials, missing surnames and shop names. `totals.json` provides the opening and closing values for each CSV. Its wrong closing value differs by ₹1,200.
+
+Move `truth.csv` to the evaluation location before giving the scoring process the statement and open ledger. Read the closing value from `totals.json`.
+
+```sh
+mv /tmp/campus-bank-case/truth.csv /tmp/campus-bank-truth.csv
+node scripts/bank-fixtures/score.js --statement /tmp/campus-bank-case/statement.csv \
+  --ledger /tmp/campus-bank-case/ledger.json --closing "$(node -p 'require("/tmp/campus-bank-case/totals.json").closing')" > /tmp/campus-bank-case/scored.json
+node scripts/bank-fixtures/evaluate.js --truth /tmp/campus-bank-truth.csv \
+  --results /tmp/campus-bank-case/scored.json
+```
+
+The default run produces 46 correct, 0 incorrect and 168 unresolved physical lines, including the 20 repeat appearances. The automatic scoring result leaves the weak case-study line, split and excess-credit examples for Accounts. The integration suite replays reference `634412098871` with the historical receipt date, checks `RCT-2026-1129` and exercises the Section B handoff.
+
 ## 5. Gateway, money approvals and finance planning
 
 - **Payment gateway.** Build the PRD sandbox initiation and recovery path with scoped Pay instalment actions and provider orders. At `POST /api/v1/integrations/payment-events`, verify the signature, timestamp and amount against provider data. Reject events older than five minutes and ignore event IDs already processed. If provider status is uncertain, query it and retry up to five times over one hour. Accepted events enter the ledger through the same validated allocation and receipt rules. Exercise the [integration contract](../prd-coverage.md#integration-contracts) in test mode or with a disclosed mock.

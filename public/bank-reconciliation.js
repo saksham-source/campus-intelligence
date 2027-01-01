@@ -1,5 +1,6 @@
 import { paymentCorrectionUI } from './fee-reversal.js';
 import { money, rupeesToPaise } from './fee-ledger.js';
+import { icon } from './workspace-visuals.js';
 
 const csvHeader = 'value_date,reference,payer,narration,credit,debit';
 const localTime = new Intl.DateTimeFormat('en-IN',{ dateStyle:'medium',timeStyle:'short' });
@@ -9,21 +10,34 @@ const stateLabels = [
   ['in_queue','Needs review'],['waiting_for_guardian','Waiting for guardian'],
   ['receipted','Receipted'],['not_a_fee','Non-fee income'],['reversed','Reversed']
 ];
+async function allocationKey(payment,data) {
+  const intent = new TextEncoder().encode(JSON.stringify([payment.id,payment.version,data]));
+  const hash = await crypto.subtle.digest('SHA-256',intent);
+  return 'bank_alloc_'+Array.from(new Uint8Array(hash),byte => byte.toString(16).padStart(2,'0')).join('');
+}
 const stateLabel = value => stateLabels.find(([key]) => key===value)?.[1] ?? value.replaceAll('_',' ');
 
 export function bankUI(ui) {
   const { element:el,api,action,notice,field,select,submitButton,submitForm,panel,empty,state,
-    appendPages,navigate,versionOptions,has } = ui;
+    appendPages,navigate,versionOptions,has,currentUser } = ui;
   const correction = paymentCorrectionUI(ui);
   const open = (type,id) => navigate('bank-reconciliation',type ? { type,id } : null,true);
   const verification = (name='verification_note') => field('Verification note',name,{ required:'',minlength:5,maxlength:300 });
-  const status = value => state(stateLabel(value));
+  const status = value => {
+    const chip = state(stateLabel(value));
+    chip.dataset.state = value;
+    return chip;
+  };
   const bankAmount = value => money(Number(value));
   const controls = (...children) => el('div',{ class:'controls' },children);
   const fact = (label,value) => el('div',{},el('dt',{},label),el('dd',{},String(value)));
   const facts = (...children) => el('dl',{ class:'bank-facts' },children);
   const buttonTo = (label,type,id) => action(label,() => open(type,id));
-  const mainLink = () => controls(buttonTo('Back to bank reconciliation'));
+  const mainLink = () => {
+    const back = buttonTo('Back to bank reconciliation');
+    back.prepend(icon('arrow-left'));
+    return controls(back);
+  };
 
   function download(name,content) {
     const url = URL.createObjectURL(new Blob([content],{ type:'text/csv;charset=utf-8' }));
@@ -74,38 +88,106 @@ export function bankUI(ui) {
       buttonTo('Open import','import',row.id));
   }
 
-  function bankRow(row) {
-    return el('article',{ class:'bank-list-row' },
-      el('div',{},el('h3',{},bankAmount(row.amount_paise)),el('p',{ class:'muted' },row.value_date+' · '+row.account_name)),
-      status(row.state),buttonTo('Review payment','payment',row.id));
+  let queueOwner, queueQuery = '', queueRows = [];
+  function sessionQueue() {
+    const identity = currentUser()?.id;
+    if (identity!==queueOwner) {
+      queueOwner = identity;
+      queueQuery = '';
+      queueRows = [];
+    }
+  }
+
+  async function queuePanel(accounts,selected) {
+    sessionQueue();
+    const rows = el('ul',{ class:'bank-queue-list','aria-label':'Bank payments','aria-describedby':'bank-queue-keys' });
+    const metrics = el('p',{ class:'bank-queue-total',role:'status' });
+    const pageActions = controls();
+    const saved = new URLSearchParams(queueQuery);
+    const limits = { inputmode:'decimal',pattern:'[0-9]+(\\.[0-9]{1,2})?',maxlength:12 };
+    const filter = el('form',{ class:'bank-queue-filters' },
+      select('Bank account','account_id',[['','All accounts'],...accounts.map(row => [row.id,row.campus+' · '+row.name])]),
+      select('Payment status','state',stateLabels),
+      field('From date','from',{ type:'date' }),field('Through date','to',{ type:'date' }),
+      field('Min. amount (₹)','min_amount_paise',limits),field('Max. amount (₹)','max_amount_paise',limits),
+      field('Min. age (days)','min_age_days',{ type:'number',min:0,max:3650000 }),
+      field('Min. import score','min_score',{ type:'number',min:0,max:100 }),
+      submitButton('Apply filters'));
+    filter.elements.account_id.required = false;
+    for (const [key,value] of saved) filter.elements[key].value = key.endsWith('_paise') ? Number(value)/100 : value;
+    const filterBox = el('details',{},el('summary',{},'Queue filters'),filter);
+    filterBox.open = Boolean(queueQuery);
+    const foot = el('p',{ class:'muted' });
+    const listButtons = () => [...rows.querySelectorAll('button')];
+    function mark(button) {
+      if (!button) return;
+      for (const sibling of listButtons()) sibling.tabIndex = sibling===button ? 0 : -1;
+    }
+    rows.addEventListener('focusin',event => { if (event.target.matches('button')) mark(event.target); });
+    rows.addEventListener('keydown',event => {
+      if (!event.target.matches('button') || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+      if (!['ArrowUp','ArrowDown'].includes(event.key)) return;
+      event.preventDefault();
+      const buttons = listButtons();
+      buttons[buttons.indexOf(event.target)+(event.key==='ArrowUp' ? -1 : 1)]?.focus();
+    });
+    async function load(query,cursor) {
+      const params = new URLSearchParams(query);
+      if (cursor) params.set('cursor',cursor);
+      const page = await api('/payments?'+params);
+      if (!cursor) {
+        queueRows = [];
+        rows.replaceChildren();
+      }
+      queueRows.push(...page.items);
+      for (const row of page.items) {
+        const button = action('',() => open('payment',row.id));
+        button.classList.add('bank-queue-row');
+        button.dataset.payment = row.id;
+        button.tabIndex = -1;
+        if (row.id===selected) button.setAttribute('aria-current','true');
+        button.append(el('strong',{},bankAmount(row.amount_paise)),
+          el('span',{ class:'muted' },row.value_date+' · '+row.age_days+'d'),
+          el('small',{ class:'muted' },row.account_name),el('small',{ class:'bank-row-score',title:'Import score' },row.score+'/100'));
+        rows.append(el('li',{},button));
+      }
+      const buttons = listButtons();
+      if (!cursor) mark(buttons.find(button => button.dataset.payment===selected) ?? buttons[0]);
+      else buttons[buttons.length-page.items.length]?.focus();
+      const qualifiedAccounts = accounts.filter(row => !params.get('account_id') || row.id===params.get('account_id'));
+      const last = qualifiedAccounts.map(row => row.last_import_at).filter(Boolean).sort().at(-1);
+      metrics.replaceChildren(el('strong',{},bankAmount(page.total_amount_paise)),
+        el('span',{},page.count+' '+(page.count===1 ? 'payment' : 'payments')));
+      foot.textContent = (page.count ? '' : 'No payments match these filters. ')+
+        (last ? 'Last import '+time(last)+'.' : 'No completed import yet.');
+      pageActions.replaceChildren(...(page.next_cursor ? [action('Load more payments',() => load(query,page.next_cursor))] : []));
+    }
+    submitForm(filter,async values => {
+      const query = new URLSearchParams();
+      for (const [key,value] of Object.entries(values)) {
+        if (value && !(key==='state' && value==='in_queue')) query.set(key,key.endsWith('_paise') ? rupeesToPaise(value) : value);
+      }
+      await load(query.toString());
+      queueQuery = query.toString();
+    });
+    await load(queueQuery);
+    return panel('Bank payments',metrics,filterBox,
+      el('p',{ id:'bank-queue-keys',class:'muted bank-keys' },
+        el('kbd',{},'↑'), ' ',el('kbd',{},'↓'),' move · ',el('kbd',{},'Enter'),' open'),
+      rows,pageActions,foot);
   }
 
   async function home() {
     const { items } = await api('/bank-accounts');
+    if (!items.length) return panel('Bank accounts',empty('There are no bank accounts available in your scope.'));
     const applicable = items.filter(row => row.can_import);
     const listing = el('div',{ class:'bank-list' });
-    const payments = el('div',{ class:'bank-list' });
-    const filter = el('form',{ class:'bank-filter' },
-      select('Bank account','account_id',[['','All bank accounts'],...items.map(row => [row.id,row.campus+' · '+row.name])]),
-      select('Payment status','state',stateLabels),submitButton('Apply filters'));
-    filter.elements.account_id.required = false;
-    await Promise.all([
-      appendPages(listing,'/bank-statements',importEntry),
-      appendPages(payments,'/payments',bankRow)
+    const [queue] = await Promise.all([
+      queuePanel(items),
+      appendPages(listing,'/bank-statements',importEntry)
     ]);
-    submitForm(filter,async ({ account_id,state }) => {
-      const query = new URLSearchParams({ state });
-      if (account_id) query.set('account_id',account_id);
-      const next = el('div');
-      await appendPages(next,'/payments?'+query,bankRow);
-      payments.replaceChildren(...next.childNodes);
-    });
-    if (!items.length) return panel('Bank accounts',empty('There are no bank accounts available in your scope.'));
-    const last = items.map(row => row.last_import_at).filter(Boolean).sort().at(-1);
-    return el('div',{ class:'stack bank-workspace' },
-      panel('Payment review',filter,payments),
-      el('div',{ class:'bank-layout' },panel('Recent imports',empty(last ? 'Last completed import '+time(last)+'.' : 'No statements have been imported.'),listing),
-        applicable.length ? importForm(applicable) : null));
+    const tools = el('div',{ class:'stack' },applicable.length ? importForm(applicable) : null,panel('Recent imports',listing));
+    return el('div',{ class:'stack bank-workspace' },el('div',{ class:'bank-home split' },queue,tools));
   }
 
   function importLine(row) {
@@ -121,6 +203,10 @@ export function bankUI(ui) {
     const retry = row.status==='failed' && row.job_id && has('bank_statements.import')
       && !['BANK_SCOPE_CHANGED','FILE_UNAVAILABLE','FILE_REJECTED','ADAPTER_UNCONFIGURED'].includes(row.last_error);
     const progress = el('span',{ role:'status' },status(row.status));
+    const scoring = !row.completed_at && row.status!=='failed'
+      ? el('div',{ class:'bank-scoring' },el('label',{ for:'bank-scoring-progress' },'Scoring '+row.credit_count+' incoming credits'),
+        el('progress',{ id:'bank-scoring-progress' }))
+      : null;
     const view = el('div',{ class:'stack bank-workspace' },mainLink(),
       panel(row.account_name,controls(progress,
         !row.completed_at && buttonTo('Refresh progress','import',id),
@@ -128,7 +214,7 @@ export function bankUI(ui) {
           await api('/jobs/'+row.job_id+'/retry',{ method:'POST',data:{} });
           await open('import',id);
         })),
-      facts(fact('Submitted',time(row.submitted_at)),fact('Validated rows',row.row_count),fact('Incoming credits',row.credit_count),
+      scoring,facts(fact('Submitted',time(row.submitted_at)),fact('Validated rows',row.row_count),fact('Incoming credits',row.credit_count),
         fact('Opening balance',bankAmount(row.opening_paise)),fact('Closing balance',bankAmount(row.closing_paise)),
         fact('Total credits',bankAmount(row.credit_paise)),fact('Total debits',bankAmount(row.debit_paise))),
       row.completed_at ? facts(fact('New',row.new_count),fact('Already known',row.duplicate_count),
@@ -180,7 +266,7 @@ export function bankUI(ui) {
       el('p',{ class:'muted bank-score-reasons' },[
         evidence.amount+' amount',evidence.reference+' reference',evidence.name+' name',evidence.date+' date',
         evidence.gateway_exact ? 'Sandbox reference verified' : null
-      ].filter(Boolean).join(' · ')),choose ? action('Choose instalment',() => choose(row)) : null);
+      ].filter(Boolean).join(' · ')),choose ? action('Review instalments',() => choose(row)) : null);
   }
 
   async function candidateReview(payment, afterDecision) {
@@ -192,21 +278,42 @@ export function bankUI(ui) {
     const allocate = el('form',{ class:'stack' },working,verification(),
       el('label',{ class:'choice' },el('input',{ type:'checkbox',required:'' }),
         'I checked the source and approve these allocations.'),
-      submitButton('Confirm and issue receipt'));
+      submitButton('Confirm and issue receipts'));
     allocate.hidden = true;
     const applied = el('p',{ class:'muted','aria-live':'polite' });
-    const picked = el('div',{ class:'stack' });
+    const selected = el('div',{ class:'stack', 'aria-live':'polite' },empty('Select a candidate to review the fee plan.'));
+    const picked = panel('Instalments',selected);
+    let selection = 0;
+    async function reviewPlan(row,focus=false) {
+      const request = ++selection;
+      selected.replaceChildren(empty('Loading instalments…'));
+      try {
+        const plan = await api('/fee-plans/'+row.plan_id);
+        if (request!==selection) return;
+        const heading = el('h3',{ tabindex:'-1' },plan.full_name || plan.application_no);
+        selected.replaceChildren(heading,
+          ...plan.instalments.map(demand => el('article',{ class:'bank-instalment' },
+            el('h4',{},'Instalment '+demand.number),empty('Due '+demand.due_on),
+            facts(fact('Demand',bankAmount(demand.amount_paise)),fact('Paid',bankAmount(demand.paid_paise)),
+              fact('Open',bankAmount(demand.balance_paise))),
+            payment.can_allocate && payment.state==='in_queue' && demand.balance_paise>0
+              ? action('Allocate to instalment '+demand.number,() => choose({ ...row,instalment_number:demand.number,open_paise:demand.balance_paise,plan_version:plan.version }))
+              : null)));
+        if (focus && heading.isConnected) heading.focus();
+      } catch (error) {
+        if (request===selection) selected.replaceChildren(empty(error.message),action('Retry instalments',() => reviewPlan(row)));
+      }
+    }
 
     function updateRemaining() {
       const amounts = [...working.querySelectorAll('input')].map(input => rupeesToPaise(input.value));
       const left = payment.amount_paise-amounts.reduce((total,amount) => total+amount,0);
-      const owners = new Set(chosen.map(row => row.plan_id)).size;
-      applied.textContent = left < 0 ? bankAmount(-left)+' over the payment total'
-        : left===0 ? 'Payment fully allocated'
-          : bankAmount(left)+(owners===1 ? ' will be credited to this ledger' : ' will stay on the payment pending beneficiary verification');
+      applied.textContent = left < 0 ? bankAmount(-left)+' over the payment total' : left>0 && chosen.length ? bankAmount(left)+(new Set(chosen.map(row => row.plan_id)).size===1
+        ? ' will be added as credit on the selected fee plan.' : ' will stay unapplied on this payment until a beneficiary is verified.')
+        : 'The full payment is allocated.';
       for (const [index,input] of [...working.querySelectorAll('input')].entries()) {
         const excess = Math.max(0,amounts[index]-chosen[index].open_paise);
-        input.closest('.bank-allocation-line').querySelector('.bank-excess').textContent = excess ? bankAmount(excess)+' above the outstanding instalment balance.' : '';
+        input.closest('.bank-allocation-line').querySelector('.bank-excess').textContent = excess ? bankAmount(excess)+' exceeds this instalment’s balance.' : '';
       }
     }
 
@@ -230,7 +337,7 @@ export function bankUI(ui) {
 
     function choose(row) {
       if (chosen.some(item => item.plan_id===row.plan_id && item.instalment_number===row.instalment_number)) {
-        notice('This instalment is already selected. Edit its amount below.',true);
+        notice('This instalment is already selected.',true);
         return;
       }
       saveDraft();
@@ -242,14 +349,16 @@ export function bankUI(ui) {
 
     if (payment.can_allocate && payment.state==='in_queue') {
       allocate.addEventListener('input',updateRemaining);
-      submitForm(allocate,async ({ verification_note },form) => {
+      submitForm(allocate,async ({ verification_note }) => {
         saveDraft();
         const allocations = chosen.map(row => ({
-          plan_id:row.plan_id,plan_version:row.plan_version,instalment_number:row.instalment_number,amount_paise:rupeesToPaise(row.tender)
+          plan_id:row.plan_id,instalment_number:row.instalment_number,amount_paise:rupeesToPaise(row.tender),plan_version:row.plan_version
         }));
         const data = { allocations,verification_note,confirm:true };
-        await api('/payments/'+payment.id+'/allocations',{ method:'POST',data,...versionOptions(form,data,payment.version) });
-        await afterDecision('Payment allocated and receipt issued.');
+        const result = await api('/payments/'+payment.id+'/allocations',{
+          method:'POST',data,version:payment.version,key:await allocationKey(payment,data)
+        });
+        await afterDecision('Payment allocated.',result);
       });
       picked.append(allocate);
     }
@@ -270,8 +379,17 @@ export function bankUI(ui) {
     }
     async function load(q) {
       const result = await api('/payments/'+payment.id+'/candidates'+(q ? '?q='+encodeURIComponent(q) : ''));
-      const canChoose = payment.can_allocate && payment.state==='in_queue';
-      results.replaceChildren(...result.items.map(row => candidateEntry(row,canChoose ? choose : null)));
+      const entries = result.items.map(row => candidateEntry(row,candidate => reviewPlan(candidate,true)));
+      results.replaceChildren(...entries.slice(0,4));
+      if (entries.length>4) {
+        const more = action('Show '+(entries.length-4)+' more candidates',() => {
+          more.replaceWith(...entries.slice(4));
+          entries[4].querySelector('button')?.focus();
+        });
+        results.append(more);
+      }
+      if (result.items[0]) await reviewPlan(result.items[0]);
+      else selected.replaceChildren(empty('Select a candidate to review the fee plan.'));
       if (!result.items.length) results.append(empty('No eligible instalments found.'));
       if (followup) {
         const unique = [...new Map(result.items.map(row => [row.plan_id,row])).values()];
@@ -281,7 +399,7 @@ export function bankUI(ui) {
     }
     await load();
     submitForm(lookup,({ q }) => load(q.trim()));
-    return el('div',{ class:'stack' },panel('Candidate instalments',lookup,results),picked,followup);
+    return { candidates:panel('Match evidence',lookup,results),picked,followup };
   }
 
   function guardianOutcome(payment,afterDecision) {
@@ -310,6 +428,7 @@ export function bankUI(ui) {
   function otherDecision(payment,afterDecision) {
     if (payment.state==='in_queue' && payment.can_allocate) {
       const form = el('form',{},field('Reason','reason',{ required:'',minlength:5,maxlength:500 }),
+        el('label',{ class:'choice' },el('input',{ type:'checkbox',required:'' }),'I verified this credit is non-fee income.'),
         submitButton('Mark as non-fee income'));
       submitForm(form,async ({ reason }) => {
         await api('/payments/'+payment.id+'/not-a-fee',{ method:'POST',version:payment.version,data:{ reason,confirm:true } });
@@ -349,9 +468,22 @@ export function bankUI(ui) {
     return el('details',{},el('summary',{},'Verify the remaining credit'),message,find,results);
   }
 
-  async function paymentPage(id) {
-    const payment = await api('/payments/'+id);
-    const afterDecision = async message => { await open('payment',id); notice(message); };
+  async function paymentPage(id,resolution) {
+    const [payment,accounts] = await Promise.all([api('/payments/'+id),api('/bank-accounts')]);
+    const queue = await queuePanel(accounts.items,id);
+    async function afterDecision(message,result) {
+      if (!result) {
+        await open('payment',id);
+        notice(message);
+        return;
+      }
+      const position = queueRows.findIndex(row => row.id===id);
+      const candidates = new URLSearchParams(queueQuery);
+      candidates.delete('state');
+      const waiting = await api('/payments?'+candidates).catch(() => null);
+      const next = queueRows[position+1]?.id ?? waiting?.items.find(row => row.id!==id)?.id;
+      await navigate('bank-reconciliation',next ? { type:'payment',id:next,resolution:result } : { type:'resolved',id,resolution:result },true);
+    }
     const imports = el('div',{ class:'bank-list' });
     const canReview = has('payments.candidates') && ['in_queue','waiting_for_guardian'].includes(payment.state);
     const [review] = await Promise.all([
@@ -368,20 +500,36 @@ export function bankUI(ui) {
       evidence.verification_note || evidence.reason || evidence.guardian_outcome || null,
       scores ? el('p',{ class:'muted' },evidence.formula_version+' · '+scores) : null);
     });
-    return el('div',{ class:'stack bank-workspace' },mainLink(),
+    return el('div',{ class:'stack bank-workspace' },mainLink(),resolutionPanel(resolution),
       panel(bankAmount(payment.amount_paise),controls(status(payment.state),buttonTo('Open original import','import',payment.original_import_id)),
         facts(fact('Bank account',payment.account_name),fact('Value date',payment.value_date),
-          payment.payer ? fact('Payer',payment.payer) : null,fact('Bank reference',payment.reference)),
+          payment.payer ? fact('Payer',payment.payer) : null,fact('Bank reference',payment.reference),
+          payment.narration!=='Masked' && payment.narration ? fact('Narration',payment.narration) : null),
         creditBeneficiary(payment,afterDecision),otherDecision(payment,afterDecision),
         payment.receipts.length ? el('ul',{ class:'bank-timeline' },...payment.receipts.map(row => el('li',{},
           row.receipt_no+' · '+bankAmount(row.amount_paise)+' ',row.reversed && status('reversed'),
-          has('accounts.read') && controls(el('a',{ href:'/api/v1/fee-receipts/'+row.id+'/pdf',download:'' },'Download receipt PDF'),
-            action('Open fee ledger',() => navigate('fee-ledger',row.plan_id,true)))))) : null),
-      guardianOutcome(payment,afterDecision),review,
+          has('accounts.read') && action('View receipt',() => navigate('fee-ledger',{ receiptId:row.id,planId:row.plan_id },true))))) : null,
+        ...enrollmentLinks(payment.enrollments)),
+      guardianOutcome(payment,afterDecision),
+      el('div',{ class:'bank-review-grid' },queue,review?.candidates,review?.picked),review?.followup,
       el('div',{ class:'bank-layout' },panel('Decision history',el('ol',{ class:'bank-timeline' },transitions)),
         panel('Statement appearances',imports)));
   }
 
-  const screens = { import:report,payment:paymentPage,line };
-  return location => location ? screens[location.type](location.id) : home();
+  function enrollmentLinks(enrollments=[]) {
+    return enrollments.map(row => el('div',{ class:'controls' },
+      row.status==='accepted' ? null : status(row.status),
+      has('admissions.read') && (row.student_id
+        ? action('Open student record',() => navigate('student-record',row.student_id,true))
+        : action('Open application',() => navigate('applications',row.application_id,true)))));
+  }
+
+  function resolutionPanel(result) {
+    if (!result?.receipts?.length) return null;
+    return panel('Payment allocated',controls(...result.receipts.map(receipt =>
+      action('View '+receipt.receipt_no,() => navigate('fee-ledger',{ receiptId:receipt.id,planId:receipt.plan_id },true)))),
+    ...enrollmentLinks(result.enrollments));
+  }
+  const screens = { import:report,payment:paymentPage,resolved:paymentPage,line };
+  return location => location ? screens[location.type](location.id,location.resolution) : home();
 }

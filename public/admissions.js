@@ -2,6 +2,7 @@ import { admissionsBoardUI } from './admissions-board.js';
 import { applicantLanguage, applicantText, chooseApplicantLanguage, voiceInput } from './applicant-language.js';
 import { documentAssistanceUI } from './document-assistance.js';
 import { admissionDecisionUI } from './admission-decisions.js';
+import { icon } from './workspace-visuals.js';
 
 const documentNames = {
   mark_sheet:'Mark sheet', photo:'Applicant photo', identity:'Non-Aadhaar identification', transfer_certificate:'Transfer certificate'
@@ -39,7 +40,11 @@ export function admissionsUI(ui) {
     { value,required:required ? '' : null,minlength:2,maxlength:120,autocomplete:'off' });
   const intakeChoices = items => items.map(i => [i.id,i.campus+' · '+i.name]);
   const intakes = async query => (await api('/intakes'+query)).items;
-  const back = (tab,label) => action(label,() => navigate(tab,null,true));
+  const back = (tab,label) => {
+    const button = action(label,() => navigate(tab,null,true));
+    button.prepend(icon('arrow-left'));
+    return button;
+  };
   const refresh = (tab,id) => navigate(tab,id,true);
   const styles = { class:'table-wrap' };
   const docTitle = name => documentNames[name] ?? name;
@@ -383,9 +388,14 @@ export function admissionsUI(ui) {
     if (own && app.status==='draft') rememberDraft(currentUser(),app.id);
     else if (own && rememberDraft(currentUser())===app.id) rememberDraft(currentUser(),null);
     const contact = app.contact && [app.contact.name,app.contact.relation,app.contact.mobile].join(' · ');
-    const summary = panel(app.full_name ?? app.application_no,
-      controls((own ? applicantState : state)(own && ['eligible','not_eligible'].includes(app.status) ? 'in_review' : app.status),back(tab,t('Back to applications'))),
-      el('p',{ class:'muted' },app.application_no),el('p',{},t(app.next_action)),
+    const context = [app.programme,app.intake,app.campus].filter(Boolean).join(' · ');
+    const summary = el('section',{ class:'panel record-profile','aria-labelledby':'application-person' },
+      el('header',{ class:'record-profile-header' },
+        el('div',{},el('p',{ class:'profile-reference' },app.application_no),
+          el('h2',{ id:'application-person' },app.full_name ?? app.application_no),
+          context ? el('p',{ class:'muted' },context) : null),
+        (own ? applicantState : state)(own && ['eligible','not_eligible'].includes(app.status) ? 'in_review' : app.status)),
+      el('p',{ class:'profile-next' },t(app.next_action)),
       app.rejection_reason ? el('p',{},app.rejection_reason) : null,
       app.information_request && ['in_review','submitted'].includes(app.status) ? el('p',{},app.information_request) : null,
       app.closure_reason ? el('p',{},app.closure_reason) : null,
@@ -396,6 +406,8 @@ export function admissionsUI(ui) {
       app.merged_into ? action('Open primary application',() => refresh(tab,app.merged_into)) : null,
       app.merged_applications.length ? details('Merged application histories',el('ul',{},app.merged_applications.map(item =>
         el('li',{},action(item.application_no,() => refresh(tab,item.id)))))) : null);
+    if (!own && workspace.enrollment?.student_id) summary.append(
+      action('Open student record',() => navigate('student-record',workspace.enrollment.student_id,true)));
     if (workspace.reminder) summary.append(el('p',{},t('Admissions reminder')+' · '+when(workspace.reminder.occurred_at)),
       el('p',{},t(workspace.reminder.note)));
     if (workspace.wait_estimate) {
@@ -407,7 +419,8 @@ export function admissionsUI(ui) {
             ' applications that finished this stage in the last '+period_days+' days. Your timing may vary.';
       summary.append(el('h3',{},t('Wait estimate')),empty(estimate));
     }
-    if (!own) summary.append(board.followUp(app,workspace,() => refresh(tab,id)));
+    const followUp = !own && board.followUp(app,workspace,() => refresh(tab,id));
+    if (followUp) summary.append(followUp);
     const canEdit = app.status==='draft' && app.is_open && (own ? has('applications.own.edit') : has('applications.manage'));
     const record = canEdit ? panel(t('Application details'),draftForm(app,tab,own))
       : panel(t('Application details'),table([t('Detail'),t('Submitted value')],[
@@ -434,7 +447,8 @@ export function admissionsUI(ui) {
         }
       }),area);
     }
-    return stacked(summary,decisions.render(app,tab,own),el('div',{ class:'application-layout' },record,documents(app,tab,own,workspace)));
+    return stacked(controls(back(tab,t('Back to applications'))),summary,decisions.render(app,tab,own),
+      el('div',{ class:'application-layout' },record,documents(app,tab,own,workspace)));
   }
 
   async function enquiries(id) {
@@ -458,10 +472,11 @@ export function admissionsUI(ui) {
   async function enquiryDetail(id) {
     const row = await api('/enquiries/'+id);
     const summary = panel(row.full_name ?? 'Enquiry',
-      back('enquiries','Back to enquiries'),
-      el('p',{},[channelNames[row.channel],row.mobile,row.birth_date,'Follow up '+row.next_contact].filter(Boolean).join(' · ')),
+      el('p',{ class:'muted' },[channelNames[row.channel],row.mobile,row.birth_date].filter(Boolean).join(' · ')),
+      el('p',{ class:'profile-next' },'Follow up '+row.next_contact),
       row.merge_reason ? el('p',{},row.merge_reason) : null,
       row.merged_into ? action('Open primary enquiry',() => refresh('enquiries',row.merged_into)) : null);
+    summary.classList.add('record-profile');
     if (!row.merged_into && !row.anonymized) {
       const owner = dropdown('Owner','owner_id',row.owners.map(staff => [staff.id,staff.name]),row.owner_id);
       const follow = el('form',{},owner,field('Next follow-up date','next_contact',{ type:'date',required:'',value:row.next_contact }),
@@ -498,7 +513,7 @@ export function admissionsUI(ui) {
       [item.full_name,channelNames[item.channel],item.owner,item.next_contact])),
     row.activity.length ? details('Activity',el('ol',{},row.activity.map(item => el('li',{},
       item.action.split('.').at(-1).replaceAll('_',' ')+' · '+when(item.occurred_at))))) : null);
-    return stacked(el('div',{ class:'split' },summary,matches),history);
+    return stacked(controls(back('enquiries','Back to enquiries')),el('div',{ class:'split' },summary,matches),history);
   }
 
   const masterNames = {

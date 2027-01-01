@@ -1,3 +1,5 @@
+import { campusScene, icon } from './workspace-visuals.js';
+
 export const boardStages = {
   new:'New',documents:'Documents',review:'Review',offered:'Offered',enrolled:'Enrolled',closed:'Closed'
 };
@@ -72,12 +74,14 @@ export function admissionsBoardUI(ui) {
     let applied = { ...initial };
     const render = async filters => {
       const wanted = filters.stage ? [filters.stage] : Object.keys(boardStages);
-      const layout = el('div',{ class:'admissions-board','data-single':wanted.length===1 ? 'true' : 'false' });
+      const layout = el('div',{ class:'admissions-board','data-single':wanted.length===1 ? 'true' : 'false',
+        tabindex:wanted.length===1 ? null : '0',role:'group','aria-label':'Admissions board columns' });
       content.replaceChildren(layout);
       content.setAttribute('aria-busy','true');
       try {
         await Promise.all(wanted.map(async stage => {
           const column = panel(boardStages[stage],empty('Loading applications…'));
+          column.dataset.stage = stage;
           const list = el('div');
           layout.append(column);
           const load = async () => {
@@ -108,19 +112,19 @@ export function admissionsBoardUI(ui) {
       await render(applied);
     });
     await render(applied);
-    return el('div',{ class:'stack' },
-      panel('Admissions board',initial.intake ? el('div',{ class:'controls' },
+    const filters = panel('Admissions board',initial.intake ? el('div',{ class:'controls' },
         empty('Showing applications for the selected intake.'),
         action('Show all intakes',() => navigate('applications',null,true))) : null,filter,
-        has('admissions.export') ? exportForm('/exports/applications','admissions-applications.csv','Download applications CSV',() => applied) : null),
-      content);
+        has('admissions.export') ? exportForm('/exports/applications','admissions-applications.csv','Download applications CSV',() => applied) : null);
+    filters.classList.add('board-filters');
+    return el('div',{ class:'stack' },filters,content);
   }
 
   async function overview() {
     const pipeline = await api('/overview/pipeline');
     const registrar = has('admissions.read');
     const nonempty = pipeline.items.length>0;
-    const title = panel('Admissions pipeline',
+    const pipelineTable = panel('Admissions pipeline',
       nonempty ? table(['Campus and department','Programme and intake','Enquiries',...Object.values(boardStages)],
         pipeline.items.map(row => [row.campus+' · '+row.department,row.programme+' · '+row.intake,row.enquiries,
           ...Object.keys(boardStages).map(stage => registrar && row[stage]
@@ -129,13 +133,45 @@ export function admissionsBoardUI(ui) {
       pipeline.truncated ? empty('Showing the first 100 intakes in your scope.') : null,
       has('admissions.export') ? exportForm('/exports/admissions-funnel','admissions-funnel.csv','Download stage counts CSV') : null);
 
+    const asOf = pipeline.items.reduce((last,row) => row.as_of>last ? row.as_of : last,'');
     const status = panel('Office data',
-      nonempty ? el('p',{},'Admissions last updated '+when(pipeline.items.reduce((last,row) => row.as_of>last ? row.as_of : last,''))+'.')
-        : empty('Admissions has no pipeline data yet.'),
+      el('div',{ class:'office-updated' },icon('history'),el('div',{},
+        el('strong',{},'Admissions last updated'),
+        asOf ? el('time',{ datetime:asOf },when(asOf)) : el('span',{},'No pipeline data yet.'))),
       registrar ? empty('Accounts, timetable and Campus Desk data are unavailable here. No previous update is recorded.') : null);
+    status.classList.add('office-status');
+    const keys = ['enquiries',...Object.keys(boardStages)];
+    const totals = Object.fromEntries(keys.map(key => [key,pipeline.items.reduce((sum,row) => sum + row[key],0)]));
+    const active = totals.new + totals.documents + totals.review + totals.offered;
+    const totalApplications = active + totals.enrolled + totals.closed;
+    const number = new Intl.NumberFormat('en-IN');
+
+    const boardLink = registrar ? action('Open admissions board',() => navigate('applications',null,true),'primary') : null;
+    boardLink?.append(icon('arrow-right'));
+    const hero = el('section',{ class:'dashboard-hero' },
+      el('div',{ class:'dashboard-hero-copy' },el('h2',{},'Admissions at a glance'),
+        el('p',{},'Track intake activity, review application stages and follow up on stalled work.'),boardLink),
+      campusScene());
+    const metrics = el('dl',{ class:'metric-grid','aria-label':pipeline.truncated ? 'Totals for the first 100 intakes' : 'Admissions totals' },
+      [
+        ['Enquiries',totals.enquiries,'enquiries','enquiries'],
+        ['Active applications',active,'applications','documents'],
+        ['Offer stage',totals.offered,'approvals','offered'],
+        ['Enrolled',totals.enrolled,'admissions','enrolled']
+      ].map(([label,count,glyph,tone]) => el('div',{ class:'metric','data-stage':tone },
+        el('dt',{},label),el('dd',{},number.format(count)),el('span',{ class:'metric-icon','aria-hidden':'true' },icon(glyph)))));
+    const stages = panel('Application stages',
+      el('p',{ class:'muted' },number.format(totalApplications)+' applications across '+number.format(pipeline.items.length)+
+        (pipeline.truncated ? ' displayed intakes' : pipeline.items.length===1 ? ' intake' : ' intakes')),
+      el('dl',{ class:'stage-tiles' },Object.entries(boardStages).map(([key,label]) =>
+        el('div',{ 'data-stage':key },el('dt',{},label),el('dd',{},number.format(totals[key])),
+          el('progress',{ max:totalApplications || 1,value:totals[key],'aria-hidden':'true' })))));
+    stages.classList.add('stage-panel');
     const stalled = panel('Stalled work',empty('Loading stalled work…'));
     const approvals = panel('Pending approvals',empty('Loading approvals…'));
-    const dashboard = el('div',{ class:'stack admissions-overview' },title,stalled,registrar ? approvals : null,status);
+    const dashboard = el('div',{ class:'stack admissions-overview' },hero,metrics,
+      el('div',{ class:'overview-pulse' },stages,status),pipelineTable,
+      el('div',{ class:registrar ? 'overview-pulse' : 'stack' },stalled,registrar ? approvals : null));
     const controls = el('form',{ class:'compact-form' },
       field('Waiting more than (days)','waiting_days_gt',{ type:'number',min:0,max:9999,value:2,required:'' }),
       submitButton('Filter stalled work'));

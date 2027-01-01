@@ -1,3 +1,4 @@
+import { decidePaymentApproval, paymentAdjustmentRoutes, withdrawPaymentApproval } from './fee-reversal-workflow.js';
 import { receiptRoutes } from './fee-receipts.js';
 import { randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
@@ -11,7 +12,9 @@ import { campusMasterRoutes } from './campus-masters.js';
 import { documentAssistanceRoutes } from './document-assistance.js';
 import { bankRoutes } from './bank-reconciliation.js';
 import { feeLedgerRoutes } from './fee-ledger.js';
-import { decidePaymentApproval, paymentAdjustmentRoutes, withdrawPaymentApproval } from './fee-reversal-workflow.js';
+import { enrollmentWorkspaceRoutes } from './enrollment-workspace.js';
+import { financeReportRoutes } from './finance-reports.js';
+import { financeCorrectionRoutes } from './finance-corrections.js';
 import { admissionsWorkspaceRoutes } from './admissions-workspace.js';
 import { campusReportRoutes, overviewRoutes } from './campus-reports.js';
 import { enquiryRoutes } from './enquiries.js';
@@ -55,7 +58,7 @@ function checkedHealth(pool, storage) {
   };
 }
 
-export function createApp({ pool, settings, storage, report = () => {}, register, scanBankStatement }) {
+export function createApp({ pool, settings, storage, report = () => {}, register, scanBankStatement, bankReceiptDate }) {
   const app = express();
   const health = checkedHealth(pool, storage);
   const api = express.Router();
@@ -108,7 +111,10 @@ export function createApp({ pool, settings, storage, report = () => {}, register
   feeLedgerRoutes(api, secure, settings);
   receiptRoutes(api, secure);
   paymentAdjustmentRoutes(api, secure, settings);
-  bankRoutes(api, secure, settings, rawFiles, scanBankStatement);
+  financeReportRoutes(api, secure, settings);
+  enrollmentWorkspaceRoutes(api, secure, settings);
+  financeCorrectionRoutes(api, secure, settings);
+  bankRoutes(api, secure, settings, rawFiles, scanBankStatement, bankReceiptDate);
   documentRoutes(api, secure, settings, storage, rawFiles);
   documentAssistanceRoutes(api, secure, settings, storage);
   campusReportRoutes(api, secure);

@@ -17,7 +17,11 @@ export async function lockAdmissionForPayment(db, applicationId) {
 }
 
 export async function enrollmentState(db, app) {
-  if (app.status !== 'accepted') return app.status;
+  if (app.status!=='accepted') {
+    if (['withdrawn','expired'].includes(app.status) && await one(db,`SELECT application_id FROM admission_finance_reviews
+      WHERE application_id=$1 AND reason IN ('late_payment','withdrawn_with_payment','expired_with_payment')`,[app.id])) return 'finance_review';
+    return app.status;
+  }
   const current = await one(db,`SELECT b.balance_paise,j.status AS job_status,
       h.status='active' AND h.expires_at>clock_timestamp() AS entitled,
       EXISTS (SELECT FROM admission_finance_reviews r WHERE r.application_id=$1
@@ -25,13 +29,13 @@ export async function enrollmentState(db, app) {
     FROM fee_plans p JOIN fee_demand_balances b ON b.plan_id=p.id AND b.number=1
     LEFT JOIN seat_holds h ON h.application_id=p.application_id
     LEFT JOIN LATERAL (
-      SELECT jobs.status FROM outbox o LEFT JOIN jobs ON jobs.event_id=o.id
+      SELECT coalesce(jobs.status,'queued') AS status FROM outbox o LEFT JOIN jobs ON jobs.event_id=o.id
       WHERE o.event_type='first_instalment_paid' AND o.object_id=p.application_id
       ORDER BY o.created_at DESC,o.id DESC LIMIT 1
     ) j ON true WHERE p.application_id=$1`,[app.id]);
   if (Number(current?.balance_paise)!==0) return app.status;
   if (!current.entitled || current.finance_review || current.job_status==='failed') return 'finance_review';
-  return 'enrollment_pending';
+  return current.job_status===null ? 'accepted' : 'enrollment_pending';
 }
 
 export async function enrollmentAdapter({ job,run }) {
@@ -50,13 +54,17 @@ export async function completeAdmissionPayment(db, ctx, app) {
   const ledger = await one(db,`SELECT b.balance_paise,p.collectible_at,p.closed_at
     FROM fee_plans p JOIN fee_demand_balances b ON b.plan_id=p.id AND b.number=1
     WHERE p.application_id=$1`,[app.id]);
-  if (!ledger || Number(ledger.balance_paise)!==0) return { status:app.status };
   const current = await one(db,`SELECT e.student_id,e.section_id FROM section_enrollments e WHERE e.application_id=$1`,[app.id]);
   if (current) return { status:'enrolled',...current };
   if (app.status === 'withdrawn') {
     await flagFinance(db,ctx,app.id,'withdrawn_with_payment');
     return { status:'finance_review' };
   }
+  if (app.status==='expired' && await one(db,'SELECT id FROM fee_records WHERE application_id=$1 AND amount_paise>0',[app.id])) {
+    await flagFinance(db,ctx,app.id,'late_payment');
+    return { status:'finance_review' };
+  }
+  if (!ledger || Number(ledger.balance_paise)!==0) return { status:app.status };
   const hold = await one(db,`SELECT h.section_id,h.status='active' AND h.expires_at>clock_timestamp() AS active FROM seat_holds h WHERE h.application_id=$1`,[app.id]);
   if (app.status !== 'accepted' || !hold?.active || !ledger.collectible_at || ledger.closed_at) {
     await flagFinance(db,ctx,app.id,'late_payment');

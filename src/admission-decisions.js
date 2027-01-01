@@ -114,7 +114,7 @@ export async function decisionView(db, ctx, settings, app, intake, own, docs) {
   const offer = await offerFor(db,app.id);
   const waiting = (await one(db,`SELECT w.id,w.section_id,s.name AS section,w.reason,w.joined_at FROM admissions_waitlist w
     JOIN sections s ON s.id=w.section_id WHERE w.application_id=$1 AND w.closed_at IS NULL`,[app.id])) ?? null;
-  const enrollment = app.status === 'enrolled' ? await one(db,`SELECT s.student_no FROM section_enrollments e
+  const enrollment = app.status === 'enrolled' ? await one(db,`SELECT s.id AS student_id,s.student_no FROM section_enrollments e
     JOIN students s ON s.id=e.student_id WHERE e.application_id=$1`,[app.id]) : null;
   const result = { blocking_documents,eligibility,eligibility_issue,recommended:Boolean(app.recommended_by),
     offer,waiting_list:waiting,enrollment,enrollment_state:await enrollmentState(db,app),documents_due_on:intake.documents_due_on,submission_due_on:intake.closes_on,

@@ -189,12 +189,13 @@ function checkedHistoryFilters(schema,data) {
 
 function historyAccess(ctx) {
   const scope = permissionScopes(ctx,'admissions.history');
+  const financeScope = permissionScopes(ctx,'reports.collection.history');
   if (ctx.grants.some(g => g.role==='system_admin' && !g.campus_id && !g.department_id)) {
     requirePermission(ctx,'audit.read',{ type:'audit' });
-    return { all:true,scope,actor:ctx.actorId };
+    return { all:true,scope,financeScope,actor:ctx.actorId };
   }
-  if (scope==='[]') throw forbidden('audit');
-  return { all:false,scope,actor:ctx.actorId };
+  if (scope==='[]' && financeScope==='[]') throw forbidden('audit');
+  return { all:false,scope,financeScope,actor:ctx.actorId };
 }
 
 async function historyRows(db,access,filters,cursor,limit) {
@@ -204,12 +205,21 @@ async function historyRows(db,access,filters,cursor,limit) {
     LEFT JOIN office_records r ON r.id=ap.record_id OR (e.object_type='office_record' AND r.id=e.object_id)
     LEFT JOIN application_documents doc ON e.object_type='application_document' AND doc.id=e.object_id
     LEFT JOIN applications a ON a.id=doc.application_id OR (e.object_type='application' AND a.id=e.object_id)
+    LEFT JOIN payment_adjustments pj ON e.object_type='payment_adjustment' AND pj.id=e.object_id
+    LEFT JOIN fee_payments reversal_fee ON ap.kind='payment_reversal' AND reversal_fee.id=ap.fee_payment_id
+    LEFT JOIN fee_plans fp ON fp.id=coalesce(pj.plan_id,reversal_fee.plan_id) OR (e.object_type='fee_plan' AND fp.id=e.object_id)
+    LEFT JOIN applications fa ON fa.id=fp.application_id
+    LEFT JOIN accounting_journal_exports journal ON e.object_type='accounting_journal' AND journal.id=e.object_id
+    LEFT JOIN bank_payments bp ON bp.id=CASE WHEN e.object_type='bank_payment' THEN e.object_id ELSE ap.bank_payment_id END
+    LEFT JOIN bank_imports bi ON e.object_type='bank_import' AND bi.id=e.object_id
+    LEFT JOIN bank_accounts ba ON ba.id=coalesce(bp.account_id,bi.account_id)
     LEFT JOIN enquiries en ON e.object_type='enquiry' AND en.id=e.object_id
     CROSS JOIN LATERAL (SELECT CASE
       WHEN r.office IS NOT NULL THEN r.office
       WHEN e.object_type IN ('application','application_document','enquiry','admissions_report','deletion_request')
         OR split_part(e.action,'.',1) IN ('application','document','enquiry','ai','official_verification') THEN 'admissions'
-      WHEN split_part(e.action,'.',1) IN ('payment','fee','bank','ledger','receipt') THEN 'accounts'
+      WHEN ap.kind='payment_reversal' OR e.object_type IN ('payment_adjustment','fee_plan','accounting_journal','collection_report','bank_payment','bank_import','bank_import_line')
+        OR split_part(e.action,'.',1) IN ('payment','fee','bank','ledger','receipt') THEN 'accounts'
       WHEN split_part(e.action,'.',1) IN ('timetable','workload') THEN 'timetable'
       WHEN split_part(e.action,'.',1) IN ('booking','service_request') THEN 'campus_desk'
       WHEN split_part(e.action,'.',1) IN ('opening','shortlist') THEN 'placement'
@@ -223,8 +233,10 @@ async function historyRows(db,access,filters,cursor,limit) {
     AND ($6::date IS NULL OR e.occurred_at < ($6::date+1)::timestamp AT TIME ZONE org.timezone)
     AND ($7::bool OR e.actor_id=$8 OR (classification.office='admissions' AND
       ((a.id IS NOT NULL AND ${scopeSQL('a',9)}) OR (r.id IS NOT NULL AND ${scopeSQL('r',9)})
-       OR (en.id IS NOT NULL AND ${scopeSQL('en',9)}))))
-    ORDER BY e.occurred_at DESC,e.id DESC LIMIT $10`,
+       OR (en.id IS NOT NULL AND ${scopeSQL('en',9)}))) OR (classification.office='accounts' AND
+      ((fa.id IS NOT NULL AND ${scopeSQL('fa',10)}) OR (journal.id IS NOT NULL AND ${scopeSQL('journal',10)})
+        OR (ba.id IS NOT NULL AND ${scopeSQL('ba',10)}))))
+    ORDER BY e.occurred_at DESC,e.id DESC LIMIT $11`,
   [cursor ?? null,filters.actor ?? null,filters.object ?? null,filters.office ?? null,filters.from ?? null,filters.to ?? null,
-    access.all,access.actor,access.scope,limit])).rows;
+    access.all,access.actor,access.scope,access.financeScope,limit])).rows;
 }

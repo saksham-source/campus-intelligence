@@ -7,6 +7,7 @@ import { one } from './db.js';
 import { checkVersion, forbidden, label, missing, page, paginate, parse, Problem, reason, uuid, wantedVersion } from './errors.js';
 import { idempotent } from './idempotency.js';
 import { publish } from './jobs.js';
+import { decidePaymentAdjustment } from './finance-corrections.js';
 import {
   allows, approverRoles, hasStaffCampusAccess, permissionScopes, requireIndependentApprover, requirePermission,
   requirePermissionScopes, requireResourcePermission, scopeSQL
@@ -278,6 +279,11 @@ export function recordRoutes(router, secure, settings, paymentApproval) {
       FROM applications a WHERE a.offer_approver_id=$1 AND a.status IN ('eligible','not_eligible')
         AND a.anonymized_at IS NULL AND ($2::uuid IS NULL OR a.id>$2) AND ${scopeSQL('a',3)}
       UNION ALL
+      SELECT j.id,j.plan_id,('payment_'||j.kind),j.status,j.version,j.created_at,j.request_reason,NULL,
+        a.application_no,'accounts',a.campus_id,a.department_id
+      FROM payment_adjustments j JOIN fee_plans f ON f.id=j.plan_id JOIN applications a ON a.id=f.application_id
+      WHERE j.approver_id=$1 AND j.status='pending' AND ($2::uuid IS NULL OR j.id>$2) AND ${scopeSQL('a',4)}
+      UNION ALL
       SELECT approval.id,coalesce(f.id,approval.bank_payment_id),approval.kind,approval.status,
         approval.version,approval.created_at,approval.request_reason,
         CASE WHEN approval.bank_payment_id IS NOT NULL THEN 'bank_payment' ELSE 'fee_receipt' END,
@@ -325,6 +331,8 @@ export function recordRoutes(router, secure, settings, paymentApproval) {
     const id = parse(uuid, req.params.id);
     const admission = await decideAdmissionApproval(db,ctx,req,settings,id);
     if (admission) return admission;
+    const adjustment = await decidePaymentAdjustment(db,ctx,req,settings,id);
+    if (adjustment) return adjustment;
     const body = parse(decisionSchema, req.body);
     const reference = await one(db, 'SELECT id,kind,record_id,requester_id,approver_id,fee_payment_id,bank_payment_id FROM approvals WHERE id=$1', [id]);
     if (!reference) throw missing('approval', id);

@@ -140,6 +140,7 @@ before(async () => {
 
   server = createApp({
     pool, settings: { ...settings, DEMO_MOBILE_CODES:true,DOCUMENT_PROVIDER_FIXTURES:true }, storage: memoryStorage, report: error => telemetry.push(error),
+    bankReceiptDate:plan => plan.application_no==='APP-2026-0187' ? '2026-12-10' : undefined,
     async scanBankStatement(bytes) {
       if (bytes.includes(Buffer.from('REJECTED-TEST-FILE'))) throw new AdapterFailure('FILE_REJECTED');
       if (bytes.includes(Buffer.from('SCANNER-UNAVAILABLE'))) throw new AdapterFailure('TEMPORARY_UNAVAILABLE');
@@ -1596,4 +1597,151 @@ test('credit settles the first instalment once and the leftover follows the enro
   assert.equal(enrolled.unapplied_credit_paise,10000);
   assert.equal(expect(await api(accountant,apply,options),201).receipt.id,paid.receipt.id);
   assert.equal(await eventCount(),initial+1);
+});
+
+test('collection totals, two-person money corrections and stored accounting journals agree',async () => {
+  await inTenant(malwa,db=>db.query('DELETE FROM request_limits'));
+  const accountant = await staff('accounts');
+  const finance = await staff('finance');
+  const registrar = await staff('registrar');
+  const eastAccounts = await staff('accounts-east');
+  const [plan] = expect(await api(accountant,'/fee-plans?q=APP-DEMO-BANK-RAHUL'),200).items;
+  const ledgerPath = '/fee-plans/'+plan.id;
+  const initial = expect(await api(accountant,ledgerPath),200);
+  const totalsPath = '/reports/collection?campus_id='+main.campus_id;
+  const totals = () => api(registrar,totalsPath).then(response => expect(response,200));
+  const before = await totals();
+  const paid = expect(await api(accountant,ledgerPath+'/payments',{ method:'POST',key:randomUUID(),version:initial.version,body:{
+    amount_paise:1530000,instalment_number:2,method:'cash',received_on:'2026-12-10',reference:'FINANCE-'+randomUUID(),
+    verification_note:'Counted cash against the synthetic collection register.',confirm:true
+  } }),201).receipt;
+  assert.equal(paid.credit_paise,100000);
+  const requestPath = ledgerPath+'/adjustments';
+  const request = (kind,fields) => api(accountant,requestPath,{ method:'POST',key:randomUUID(),body:{
+    kind,...fields,approver_id:finance.id,reason:'Verified the original accounting documents.',confirm:true
+  } }).then(response=>expect(response,201));
+  const decide = (adjustment,body,client=finance,key=randomUUID()) => api(client,'/approvals/'+adjustment.id+'/decision',
+    { method:'POST',version:adjustment.version,key,body });
+  const waiver = await request('waiver',{ instalment_number:3,amount_paise:5000 });
+  expect(await decide(waiver,{ decision:'approve' },accountant),403,'SELF_APPROVAL');
+  assert.ok(expect(await api(finance,'/approvals?limit=100'),200).items.some(row=>row.id===waiver.id && row.kind==='payment_waiver'));
+  const waiverKey = randomUUID();
+  assert.equal(expect(await decide(waiver,{ decision:'approve' },finance,waiverKey),200).status,'executed');
+  assert.equal(expect(await decide(waiver,{ decision:'approve' },finance,waiverKey),200).status,'executed');
+  const rejected = await request('refund',{ payment_id:paid.payment_id,amount_paise:5000 });
+  assert.equal(expect(await decide(rejected,{ decision:'reject',reason:'The initial paperwork was superseded.' }),200).status,'rejected');
+  const refund = await request('refund',{ payment_id:paid.payment_id,amount_paise:125000 });
+  const approved = expect(await decide(refund,{ decision:'approve' }),200);
+  assert.equal(approved.status,'approved');
+  assert.equal((await totals()).received_paise,String(BigInt(before.received_paise)+1530000n));
+  const settlement = { method:'POST',version:approved.version,key:randomUUID(),
+    body:{ reference:'REF-'+randomUUID(),confirm:true } };
+  const path = '/payment-adjustments/'+refund.id+'/settlement';
+  expect(await api(accountant,path,settlement),403,'SELF_APPROVAL');
+  const settled = expect(await api(finance,path,settlement),200);
+  assert.equal(settled.status,'executed');
+  assert.deepEqual(expect(await api(finance,path,settlement),200),settled);
+  const updated = expect(await api(accountant,ledgerPath),200);
+  assert.equal(updated.unapplied_credit_paise,0);
+  assert.equal(updated.instalments[1].balance_paise,25000);
+  assert.equal(updated.instalments[2].waived_paise,5000);
+  assert.equal((await totals()).received_paise,String(BigInt(before.received_paise)+1405000n));
+  expect(await api(registrar,'/payment-adjustments'),403);
+  assert.ok(expect(await api(finance,'/payment-adjustments/reversals'),200).items.some(row=>row.status==='executed'));
+  expect(await api(registrar,'/payment-adjustments/reversals'),403);
+  const allowedHistory = expect(await api(registrar,'/admin/audit?office=accounts&object='+waiver.id),200);
+  assert.ok(allowedHistory.items.some(row=>row.action==='payment_adjustment.executed'));
+
+  const journalPath = '/accounting-journals';
+  const journalOptions = { method:'POST',key:randomUUID(),body:{
+    campus_id:main.campus_id,from:updated.today,to:updated.today,confirm:true
+  } };
+  expect(await api(eastAccounts,journalPath,journalOptions),404);
+  expect(await api(registrar,journalPath,journalOptions),403);
+  const journal = expect(await api(accountant,journalPath,journalOptions),201);
+  assert.deepEqual(expect(await api(accountant,journalPath,journalOptions),201),journal);
+  const download = journalPath+'/'+journal.id+'/csv';
+  const first = await api(accountant,download);
+  assert.match(expect(first,200),/^date,fee_head,net_amount_inr\r\n/);
+  assert.match(first.body,/,(tuition|lab|exam|deposit),/);
+  assert.equal(first.headers.get('x-journal-number'),journal.journal_number);
+  assert.equal(expect(await api(finance,download),200),first.body);
+  expect(await api(eastAccounts,download),404);
+  assert.equal(expect(await api(accountant,journalPath),200).items[0].exported_at,journal.exported_at);
+});
+
+test('the Sanjay Verma bank line replays RCT-2026-1129 and hands Section B to the coordinator',async () => {
+  const accountant = await staff('accounts');
+  const admissions = await staff('admissions');
+  const coordinator = await staff('timetable');
+  const east = await staff('admissions-east');
+  const fixture = await inTenant(malwa,async db => {
+    const original = await one(db,`SELECT a.*,p.terms,p.fee_structure_id,u.password_hash FROM applications a
+      JOIN fee_plans p ON p.application_id=a.id JOIN users u ON u.id=a.owner_id WHERE a.application_no='APP-DEMO-BANK-RIYA'`);
+    const user = await one(db,`INSERT INTO users (organization_id,email,name,password_hash,status,created_by,updated_by)
+      VALUES ($1,'case-study@malwa.example','Riya Verma',$2,'active',$3,$3) RETURNING id`,
+    [malwa.id,original.password_hash,malwa.system_actor_id]);
+    const app = await one(db,`INSERT INTO applications
+      (organization_id,campus_id,department_id,programme_id,intake_id,application_no,full_name,owner_id,status,checklist,created_by,updated_by)
+      VALUES ($1,$2,$3,$4,$5,'APP-2026-0187','Riya Verma',$6,'accepted',ARRAY['mark_sheet'],$7,$7) RETURNING id`,
+    [malwa.id,main.campus_id,main.id,original.programme_id,original.intake_id,user.id,malwa.system_actor_id]);
+    const section = await one(db,"SELECT id FROM sections WHERE intake_id=$1 AND name='Section B'",[original.intake_id]);
+    const registrar = await one(db,"SELECT id FROM users WHERE email='registrar@malwa.example'");
+    const offer = await one(db,`INSERT INTO admission_offers (organization_id,intake_id,application_id,section_id,reply_by,reason,decided_by)
+      VALUES ($1,$2,$3,$4,clock_timestamp()+interval '1 day','Replay the synthetic December case study',$5) RETURNING reply_by`,
+    [malwa.id,original.intake_id,app.id,section.id,registrar.id]);
+    await db.query(`INSERT INTO seat_holds (organization_id,intake_id,application_id,section_id,expires_at) VALUES ($1,$2,$3,$4,$5)`,
+      [malwa.id,original.intake_id,app.id,section.id,offer.reply_by]);
+    const plan = await one(db,`INSERT INTO fee_plans (organization_id,application_id,fee_structure_id,terms,collectible_at)
+      VALUES ($1,$2,$3,$4,clock_timestamp()) RETURNING id`,[malwa.id,app.id,original.fee_structure_id,original.terms]);
+    const contact = seal(settings,JSON.stringify({ name:'Sanjay Kumar Verma',phone:'9000000100' }),
+      fieldAAD(malwa.id,app.id,'fee_guardian_contact'));
+    await db.query('INSERT INTO fee_guardian_contacts (organization_id,application_id,authorized_by,contact_secret) VALUES ($1,$2,$3,$4)',
+      [malwa.id,app.id,user.id,contact]);
+    await db.query(`INSERT INTO fee_receipt_counters (organization_id,year,last_number) VALUES ($1,2026,1128)
+      ON CONFLICT (organization_id,year) DO UPDATE SET last_number=1128 WHERE fee_receipt_counters.last_number<1128`,[malwa.id]);
+    return { app,plan };
+  });
+  const bank = expect(await api(accountant,'/bank-accounts'),200).items.find(row => row.campus==='Main Campus');
+  const upload = expect(await api(accountant,'/bank-statements?'+new URLSearchParams({ account_id:bank.id,opening:'0',closing:'28600' }),{
+    method:'POST',type:'text/csv',key:randomUUID(),
+    bytes:Buffer.from('value_date,reference,payer,narration,credit,debit\n2026-12-10,634412098871,Sanjay K Verma,UPI-SANJAY K VERMA-COLLEGE FEE,28600,\n')
+  }),201);
+  assert.equal(upload.queued_count,1);
+  const [line] = expect(await api(accountant,'/bank-statements/'+upload.id+'/lines'),200).items;
+  const queue = expect(await api(accountant,'/payments?'+new URLSearchParams({
+    account_id:bank.id,from:'2026-12-10',to:'2026-12-10',min_amount_paise:'2860000',max_amount_paise:'2860000',
+    min_age_days:'0',min_score:'68'
+  })),200);
+  const payment = queue.items.find(row => row.id===line.payment_id);
+  assert.equal(payment.score,68);
+  assert.equal(queue.total_amount_paise,String(queue.count*2860000));
+  const path = '/payments/'+payment.id;
+  const matches = await api(accountant,path+'/candidates');
+  assert.equal(expect(matches,200).items.find(row=>row.plan_id===fixture.plan.id).score,68);
+  const options = { method:'POST',key:randomUUID(),version:payment.version,body:{
+    allocations:[{ plan_id:fixture.plan.id,amount_paise:2860000,instalment_number:1 }],
+    verification_note:'Verified the registered contact and the last four digits 8871.',confirm:true
+  } };
+  const posted = expect(await api(accountant,path+'/allocations',options),201);
+  assert.equal(posted.receipts[0].receipt_no,'RCT-2026-1129');
+  assert.equal(posted.receipts[0].issued_on,'2026-12-10');
+  assert.equal(posted.enrollments[0].status,'enrollment_pending');
+  assert.deepEqual(expect(await api(accountant,path+'/allocations',options),201),posted);
+  const pdf = await api(accountant,'/fee-receipts/'+posted.receipts[0].id+'/pdf');
+  assert.equal(expect(pdf,200).subarray(0,5).toString(),'%PDF-');
+  await worker({ batch:100 });
+  const { enrollments:[enrolled] } = expect(await api(accountant,path),200);
+  assert.equal(enrolled.status,'enrolled');
+  const recordPath = '/students/'+enrolled.student_id+'/admissions-record';
+  assert.equal(expect(await api(admissions,recordPath),200).items[0].section,'Section B');
+  expect(await api(east,recordPath),404);
+  const handoffs = '/timetable/enrollment-handoffs';
+  assert.ok(expect(await api(coordinator,handoffs+'?limit=100'),200).items.some(row=>row.id===fixture.app.id && row.section==='Section B'));
+  const finding = { method:'POST',key:randomUUID(),body:{
+    outcome:'conflict',finding:'Review the Section B laboratory capacity in the synthetic draft timetable.'
+  } };
+  expect(await api(accountant,handoffs+'/'+fixture.app.id+'/findings',finding),403);
+  expect(await api(coordinator,handoffs+'/'+fixture.app.id+'/findings',finding),201);
+  assert.equal(expect(await api(admissions,recordPath),200).items[0].timetable_outcome,'conflict');
 });

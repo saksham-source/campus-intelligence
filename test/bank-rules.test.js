@@ -1,3 +1,7 @@
+import { execFileSync, spawnSync } from 'node:child_process';
+import { mkdtempSync, readFileSync, rmSync, renameSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { automaticCandidate, scoreCandidates } from '../src/bank-matching.js';
@@ -45,4 +49,30 @@ test('CSV supports BOM, escaped quotes, debit balances and physical record numbe
   assert.equal(statementMoney('-0.01',{ signed:true }),-1);
   assert.equal(statementMoney('1e3'),null);
   assert.throws(() => parseStatement(Buffer.alloc(10*1024*1024+1),settings),{ code:'BAD_ROW' });
+});
+
+
+test('synthetic statements score without truth and report the wrong declared total separately',() => {
+  const directory = mkdtempSync(join(tmpdir(),'campus-statement-'));
+  const truth = directory+'-truth.csv';
+  const run = (script,args) => execFileSync(process.execPath,['scripts/bank-fixtures/'+script+'.js',...args],{ encoding:'utf8' });
+  try {
+    run('generate',['--output',directory,'--wrong_total']);
+    const totals = JSON.parse(readFileSync(join(directory,'totals.json'),'utf8'));
+    renameSync(join(directory,'truth.csv'),truth);
+    const scoreArgs = ['--statement',join(directory,'statement.csv'),'--ledger',join(directory,'ledger.json'),'--closing',totals.closing];
+    const results = join(directory,'scored.json');
+    writeFileSync(results,run('score',scoreArgs));
+    const { results:scored } = JSON.parse(readFileSync(results,'utf8'));
+    assert.equal(scored.length,214);
+    assert.deepEqual([scored[0].reference,scored[0].score,scored[0].plan_ids],['634412098871',68,[]]);
+    const evaluation = JSON.parse(run('evaluate',['--truth',truth,'--results',results]));
+    assert.deepEqual([evaluation.correct,evaluation.incorrect,evaluation.unresolved,evaluation.duplicate_lines],[46,0,168,20]);
+    const rejected = spawnSync(process.execPath,['scripts/bank-fixtures/score.js',...scoreArgs.slice(0,-1),totals.wrong_closing],{ encoding:'utf8' });
+    assert.equal(rejected.status,1);
+    assert.deepEqual(JSON.parse(rejected.stderr),{ code:'TOTAL_MISMATCH',fields:{ difference_paise:120000 } });
+  } finally {
+    rmSync(directory,{ recursive:true,force:true });
+    rmSync(truth,{ force:true });
+  }
 });

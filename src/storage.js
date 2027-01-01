@@ -1,3 +1,4 @@
+import { maxFileBytes } from './upload-limits.js';
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { connect as socketConnect } from 'node:net';
@@ -18,7 +19,7 @@ const formats = {
 };
 const timeout = 15000;
 
-export const maxFileBytes = 10 * 1024 * 1024;
+export { maxFileBytes } from './upload-limits.js';
 
 export function createStorage(settings) {
   const client = new S3Client({

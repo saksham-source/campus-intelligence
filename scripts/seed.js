@@ -43,6 +43,7 @@ async function seedTenant(slug, name, campusNames, hash) {
       ['accounts','Accounts Officer','accounts',accounts],
       ['finance','Finance Head','finance_head',null],
       ['department','Department Head','department_head',first],
+      ['timetable','Timetable Coordinator','timetable_coordinator',first],
       ...(scopes[1] ? [['admissions-east','East Campus Admissions','admissions',scopes[1]],
         ['accounts-east','East Campus Accounts','accounts',accounts2]] : [])
     ];

@@ -25,7 +25,7 @@ const search = page.extend({ q:z.string().trim().max(120).optional() });
 const planSelect = `SELECT p.id,p.application_id,p.terms,p.fee_structure_id,p.collectible_at,p.closed_at,p.ledger_version AS version,
   a.organization_id,a.campus_id,a.department_id,a.owner_id,a.status,a.application_no,a.full_name,
   c.name AS campus,s.name AS section,e.student_id,student.student_no,student.user_id AS student_user_id,
-  e.student_id IS NOT NULL AS enrollment_active,student.user_id AS student_user_id,
+  (e.student_id IS NOT NULL AND a.status='enrolled') AS enrollment_active,
   (e.student_id IS NOT NULL AND a.status='enrolled') AS enrollment_active,
   EXISTS (SELECT FROM fee_records legacy WHERE legacy.organization_id=a.organization_id AND legacy.application_id=a.id
     AND legacy.payment_id IS NULL AND legacy.amount_paise>0 AND NOT EXISTS (
@@ -66,11 +66,11 @@ export async function findPlan(db, id) {
 }
 
 export async function feeDemands(db, id) {
-  const { rows } = await db.query(`SELECT number,due_on,amount_paise,deposit_paise,paid_paise,balance_paise
+  const { rows } = await db.query(`SELECT number,due_on,amount_paise,deposit_paise,paid_paise,balance_paise,waived_paise
     FROM fee_demand_balances WHERE plan_id=$1 ORDER BY number`,[id]);
   return rows.map(row => ({
     ...row,amount_paise:Number(row.amount_paise),deposit_paise:Number(row.deposit_paise),
-    paid_paise:Number(row.paid_paise),balance_paise:Number(row.balance_paise)
+    paid_paise:Number(row.paid_paise),balance_paise:Number(row.balance_paise),waived_paise:Number(row.waived_paise)
   }));
 }
 
@@ -237,6 +237,10 @@ async function publishFirstPayment(db,ctx,app,planId,demands,receipt,key) {
 
 export async function recordFeeReversal(db,ctx,payment,plan,reason,approvalId) {
   await lockLedger(db,payment.id,[plan.id]);
+  if (await one(db,`SELECT id FROM payment_adjustments
+    WHERE payment_id=$1 AND kind='refund' AND status IN ('approved','executed')`,[payment.id])) {
+    throw new Problem(409,'REFUND_EXISTS','This payment already has an approved or recorded refund.');
+  }
   await db.query(`INSERT INTO fee_reversals (organization_id,payment_id,posted_by,reversed_by,reason,approval_id)
     VALUES ($1,$2,$3,$4,$5,$6)`,[ctx.organizationId,payment.id,payment.posted_by,ctx.actorId,reason,approvalId]);
   await flagFinance(db,ctx,plan.application_id,'payment_reversed');
@@ -356,13 +360,28 @@ export function feeLedgerRoutes(router,secure,settings) {
     const credits = await one(db,'SELECT coalesce(sum(balance_paise),0) AS total FROM fee_credit_balances WHERE plan_id=$1',[id]);
     const legacyCredit = await one(db,'SELECT coalesce(sum(credit_paise),0) AS total FROM legacy_fee_reconciliations WHERE plan_id=$1',[id]);
     const paid = instalments.reduce((sum,row) => sum+row.paid_paise,0);
-    const depositPaid = instalments.reduce((sum,row) => sum+Math.max(0,row.deposit_paise-row.balance_paise),0);
+    const depositPaid = instalments.reduce((sum,row) => sum+Math.max(0,row.deposit_paise-row.balance_paise-row.waived_paise),0);
     await audit(db,ctx,'fee_plan.read',planType,id);
     return { ...planIdentity(plan),enrollment_state:await enrollmentState(db,{ id:plan.application_id,status:plan.status }),
       today:plan.today,terms:plan.terms,version:plan.version,instalments,
       paid_paise:paid,fee_income_paid_paise:paid-depositPaid,deposit_paid_paise:depositPaid,unapplied_credit_paise:Number(credits.total)+Number(legacyCredit.total),
       balance_paise:instalments.reduce((sum,row) => sum+row.balance_paise,0),
-      can_post:canPost(plan) && allows(ctx,'payments.allocate',plan) };
+      can_post:canPost(plan) && allows(ctx,'payments.allocate',plan),
+      can_request_adjustment:allows(ctx,'payment_adjustments.request',plan) };
+  }));
+
+  router.get('/fee-plans/:id/correction-history',secure(async (db,ctx,req) => {
+    const plan = await findPlan(db,parse(uuid,req.params.id));
+    await requireRead(db,ctx,plan);
+    const { cursor,limit=15 } = parse(page,req.query);
+    const { rows } = await db.query(`SELECT j.id,j.kind,j.amount_paise,j.instalment_number,j.executed_at,f.receipt_no
+      FROM payment_adjustments j LEFT JOIN fee_receipt_payments l ON l.payment_id=j.payment_id
+      LEFT JOIN fee_records f ON f.id=l.receipt_id
+      WHERE j.plan_id=$1 AND j.status='executed' AND ($2::uuid IS NULL OR (j.executed_at,j.id)<(
+        SELECT executed_at,id FROM payment_adjustments WHERE id=$2 AND plan_id=$1))
+      ORDER BY j.executed_at DESC,j.id DESC LIMIT $3`,[plan.id,cursor ?? null,limit+1]);
+    await audit(db,ctx,'fee_plan.corrections_read',planType,plan.id);
+    return paginate(rows.map(receiptAmounts),limit);
   }));
 
   router.get('/fee-plans/:id/receipts',secure(async (db,ctx,req) => {
@@ -383,6 +402,7 @@ export function feeLedgerRoutes(router,secure,settings) {
       ...receiptAmounts(row),my_request:requester && row.my_request,
       approval_version:requester ? row.approval_version : undefined,bank_payment_id:requester ? row.bank_payment_id : undefined,
       pending_approval_id:requester ? row.pending_approval_id : undefined,
+      can_request_refund:requester && !row.reversed_at && row.method!=='credit',
       can_request_reversal:requester && !row.reversed_at && !row.bank_payment_id && !row.pending_approval_id
     })),limit);
   }));

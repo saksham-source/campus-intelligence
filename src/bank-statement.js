@@ -1,6 +1,6 @@
 import { z } from 'zod';
 import { Problem } from './errors.js';
-import { maxFileBytes } from './storage.js';
+import { maxFileBytes } from './upload-limits.js';
 
 export const statementHeader = 'value_date,reference,payer,narration,credit,debit';
 export const maxCredit = 30_000_000_000;

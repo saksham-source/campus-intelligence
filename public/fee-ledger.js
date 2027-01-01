@@ -1,3 +1,4 @@
+import { icon } from './workspace-visuals.js';
 import { paymentCorrectionUI } from './fee-reversal.js';
 
 const moneyFormat = new Intl.NumberFormat('en-IN',{ style:'currency',currency:'INR' });
@@ -16,7 +17,7 @@ export function rupeesToPaise(value) {
 
 export function feeLedgerUI(ui) {
   const { element:el,api,action,notice,field,select,submitButton,submitForm,panel,empty,state,
-    appendPages,navigate,versionOptions,currentUser } = ui;
+    appendPages,navigate,versionOptions,currentUser,adjustmentControl } = ui;
   const correction = paymentCorrectionUI(ui);
 
   function definition(label,value) {
@@ -120,6 +121,7 @@ export function feeLedgerUI(ui) {
       el('strong',{ class:'fee-amount' },money(row.amount_paise)),
       row.reversed_at ? state('reversed') : null,
       open,
+      row.can_request_refund && adjustmentControl(plan,{ payment_id:row.payment_id }),
       row.pending_approval_id ? correction.pending(row,refresh) : null,
       row.can_request_reversal ? correction.request('/fee-payments/'+row.payment_id+'/reversal',plan.version,refresh) : null,
       row.bank_payment_id ? action('Open bank payment',() => navigate('bank-reconciliation',{ type:'payment',id:row.bank_payment_id },true)) : null);
@@ -252,6 +254,27 @@ export function feeLedgerUI(ui) {
       empty('Ask the guardian for the account ID shown on their Fee ledger page.'),form);
   }
 
+  async function correctionsHistory(id) {
+    const path = '/fee-plans/'+id+'/correction-history';
+    const first = await api(path);
+    if (!first.items.length) return null;
+    const date = new Intl.DateTimeFormat('en-IN',{ dateStyle:'medium',timeZone:currentUser().organization.timezone });
+    const row = item => el('li',{ class:'fee-receipt-row' },
+      el('div',{},el('strong',{},item.kind==='refund' ? 'Refund' : 'Waiver'),
+        el('div',{ class:'muted' },[item.receipt_no,item.instalment_number && 'Instalment '+item.instalment_number,
+          date.format(new Date(item.executed_at))].filter(Boolean).join(' · '))),
+      el('strong',{ class:'fee-amount' },money(item.amount_paise)));
+    const list = el('ul',{ class:'fee-receipt-list' },...first.items.map(row));
+    if (first.next_cursor) {
+      const more = action('Load earlier corrections',async () => {
+        await appendPages(list,path,row,first.next_cursor);
+        more.remove();
+      });
+      return panel('Recorded corrections',list,more);
+    }
+    return panel('Recorded corrections',list);
+  }
+
   async function ledger(id) {
     const plan = await api('/fee-plans/'+id);
     const list = el('ul',{ class:'fee-receipt-list' });
@@ -268,12 +291,13 @@ export function feeLedgerUI(ui) {
       }
       if (button) rows[0]?.querySelector('button')?.focus();
     }
-    await receiptPage();
+    const [,recordedCorrections] = await Promise.all([receiptPage(),correctionsHistory(id)]);
     const schedule = panel('Instalment schedule',el('ol',{ class:'fee-schedule' },plan.instalments.map(row =>
       el('li',{},
         el('div',{},el('h3',{},'Instalment '+row.number),el('p',{ class:'muted' },'Due '+day(row.due_on))),
         el('dl',{ class:'fee-schedule-amounts' },
           definition('Demand',money(row.amount_paise)),definition('Applied',money(row.paid_paise)),
+          row.waived_paise>0 ? definition('Waived',money(row.waived_paise)) : null,
           definition('Outstanding',money(row.balance_paise))),
         el('progress',{ value:row.paid_paise,max:row.amount_paise || 1,'aria-label':'Instalment '+row.number+' applied' })))));
     const terms = plan.terms;
@@ -297,18 +321,23 @@ export function feeLedgerUI(ui) {
         definition('Unapplied credit',money(plan.unapplied_credit_paise)),
         definition('Refundable deposit',money(plan.deposit_paid_paise)+' of '+money(terms.deposit_paise))));
     const consent = currentUser().permissions.includes('applications.own.read') ? guardianConsent(plan) : null;
+    const canSeeStudent = plan.student_id && currentUser().permissions.includes('admissions.read');
+    const corrections = plan.can_request_adjustment && panel('Fee corrections',
+      adjustmentControl(plan),action('View finance requests',() => navigate('finance-approvals',{ planId:id },true)));
     const paymentPanel = plan.can_post && plan.balance_paise>0 ? postForm(plan) : null;
     const staff = currentUser().permissions.includes('accounts.read');
     const [earlier,credits] = await Promise.all([staff ? legacyReceipts(plan) : null,creditHistory(plan)]);
     const own = currentUser().permissions.includes('applications.own.read');
     const share = own && plan.student_id ? shareReceipts(plan) : null;
     const work = el('div',{ class:'fee-ledger-grid' },
-      el('div',{ class:'stack' },schedule,history,credits,earlier),el('div',{ class:'stack' },paymentPanel,snapshot,consent,share));
+      el('div',{ class:'stack' },schedule,history,recordedCorrections,credits,earlier),el('div',{ class:'stack' },paymentPanel,corrections,snapshot,consent,share));
+    const back = action(own && !staff ? 'Back to application' : 'Back to fee plans',
+      () => own && !staff ? navigate('my-applications',plan.application_id,true) : navigate('fee-ledger',null,true));
+    back.prepend(icon('arrow-left'));
     return el('div',{ class:'stack fee-ledger',lang:'en' },
-      el('div',{ class:'controls' },action(own && !staff ? 'Back to application' : 'Back to fee plans',
-        () => own && !staff ? navigate('my-applications',plan.application_id,true) : navigate('fee-ledger',null,true)),
-      action('Refresh ledger',() => navigate('fee-ledger',id,true)),
-      paymentPanel && action('Record payment',() => paymentPanel.querySelector('input').focus(),'fee-payment-jump')),
+      el('div',{ class:'controls' },back,action('Refresh ledger',() => navigate('fee-ledger',id,true)),
+        canSeeStudent && action('Open student record',() => navigate('student-record',plan.student_id,true)),
+        paymentPanel && action('Record payment',() => paymentPanel.querySelector('input').focus(),'fee-payment-jump')),
       summary,work);
   }
 
@@ -336,5 +365,13 @@ export function feeLedgerUI(ui) {
       panel('Fee plans',form,results));
   }
 
-  return id => id ? ledger(id) : list();
+  return async location => {
+    if (!location) return list();
+    if (typeof location==='string') return ledger(location);
+    const receipt = await api('/fee-receipts/'+location.receiptId);
+    const open = action('Open printable receipt',() => receiptDialog(receipt,open),'primary');
+    return panel(receipt.receipt_no,open,
+      el('a',{ href:'/api/v1/fee-receipts/'+receipt.id+'/pdf',download:'' },'Download receipt PDF'),
+      receipt.plan_id ? action('Open fee ledger',() => navigate('fee-ledger',receipt.plan_id,true)) : null);
+  };
 }

@@ -1,7 +1,10 @@
 import { applicantLanguage,applicantText } from './applicant-language.js';
 import { admissionsUI } from './admissions.js';
 import { bankUI } from './bank-reconciliation.js';
+import { financeUI } from './finance-workspace.js';
+import { enrollmentUI } from './enrollment-workspace.js';
 import { feeLedgerUI } from './fee-ledger.js';
+import { campusScene, icon } from './workspace-visuals.js';
 
 const $ = selector => document.querySelector(selector);
 const view = $('#content');
@@ -10,6 +13,8 @@ const authStatus = $('#auth-status');
 const app = { user: null, challenge: null, invitation: null, tab: null, record: null, sequence: 0, fieldSequence: 0 };
 const labels = {
   admissions: 'Admissions', accounts: 'Accounts', 'fee-ledger': 'Fee ledger', 'bank-reconciliation':'Bank reconciliation', approvals: 'Approvals', jobs: 'Jobs and alerts',
+  collection:'Collections', 'accounting-journals':'Accounting journals', 'finance-approvals':'Finance approvals',
+  'student-record':'Student record','timetable-handoffs':'Timetable handoffs',
   users: 'Users', audit: 'History', overview: 'Overview', administration: 'Administration',
   enquiries: 'Enquiries', applications: 'Applications', 'my-applications': 'My applications',
   masters: 'Programmes', fees:'Fee structures', rules: 'Rules', reports: 'Campus reports', retention: 'Records retention'
@@ -20,6 +25,33 @@ const roleNames = {
   timetable_coordinator: 'Timetable coordinator', teacher: 'Teacher', campus_admin: 'Campus administrator',
   placement: 'Placement officer', applicant: 'Applicant', student: 'Student', guardian: 'Guardian'
 };
+const navGroups = [
+  ['Workspace', ['overview','my-applications']],
+  ['Admissions', ['enquiries','applications','admissions','reports']],
+  ['Finance', ['fee-ledger','bank-reconciliation','collection','finance-approvals','accounting-journals','accounts']],
+  ['Operations', ['timetable-handoffs','approvals','jobs','administration','rules','fees','audit','retention']]
+];
+const navIcons = {
+  overview:'overview','my-applications':'applications',enquiries:'enquiries',applications:'applications',
+  admissions:'admissions',reports:'reports','fee-ledger':'ledger','bank-reconciliation':'bank',accounts:'accounts',
+  collection:'reports','accounting-journals':'ledger','finance-approvals':'approvals','timetable-handoffs':'applications',
+  approvals:'approvals',jobs:'jobs',administration:'settings',rules:'settings',fees:'ledger',audit:'history',retention:'retention'
+};
+const menu = $('#workspace-menu');
+
+function closeMenu() {
+  menu.setAttribute('aria-expanded','false');
+}
+
+menu.addEventListener('click',() => {
+  menu.setAttribute('aria-expanded',String(menu.getAttribute('aria-expanded') !== 'true'));
+});
+$('#rail').addEventListener('keydown',event => {
+  if (event.key !== 'Escape' || menu.getAttribute('aria-expanded') !== 'true' || !menu.getClientRects().length) return;
+  closeMenu();
+  menu.focus();
+});
+$('#auth-art').append(campusScene());
 
 function element(tag, attributes = {}, ...children) {
   const node = document.createElement(tag);
@@ -220,8 +252,10 @@ async function loadOffice(office) {
 async function loadRecord(office, id) {
   const record = await api('/records/' + id);
   const main = panel(record.title, entry('Record status', 'Updated ' + date(record.updated_at), record.status));
+  main.classList.add('record-profile');
+  const back = action('Back to records', () => navigate(office, null, true));
+  back.prepend(icon('arrow-left'));
   const tools = element('div', { class: 'stack' });
-  main.prepend(action('Back to records', () => navigate(office)));
   for (const approval of record.approvals) {
     main.append(entry(approval.kind === 'initial' ? 'Approval' : 'Correction',
       approval.decision_reason ?? approval.request_reason ?? ('Requested ' + date(approval.created_at)), approval.status));
@@ -310,7 +344,9 @@ async function loadRecord(office, id) {
     files.append(element('div', { 'data-private-details': '' },
       Object.keys(data).length ? sensitive : empty('No protected fields are stored.')));
   }));
-  return element('div', { class: 'split' }, element('div', { class: 'stack' }, main, files), tools);
+  return element('div', { class: 'stack' }, element('div', { class: 'controls' }, back),
+    element('div', { class: tools.childElementCount ? 'split' : 'stack' },
+      element('div', { class: 'stack' }, main, files), tools.childElementCount ? tools : null));
 }
 
 function nonempty(data) {
@@ -329,9 +365,18 @@ async function loadApprovals(destination='approvals') {
   if (destination===null) destination='approvals';
   const list = panel('Awaiting your decision');
   await appendPages(list, '/approvals', row => {
+    if (['payment_refund','payment_waiver'].includes(row.kind)) return element('article',{ class:'entry' },
+      element('h3',{},row.title+' · '+(row.kind==='payment_refund' ? 'Refund' : 'Waiver')),
+      empty(row.request_reason),action('Open finance request',() => navigate('finance-approvals',{ planId:row.record_id },true)));
     if (row.kind==='admission_offer') return element('article',{ class:'entry' },
       element('h3',{},row.title),empty('Admissions recommendation'),
       action('Open recommendation',() => navigate('applications',row.record_id,true)));
+    if (row.kind==='payment_reversal') return element('article',{ class:'entry' },
+      element('h3',{},row.title),empty(row.request_reason),
+      row.correction_title==='bank_payment'
+        ? action('Review bank payment',() => navigate('bank-reconciliation',{ type:'payment',id:row.record_id },true))
+        : action('Review receipt',() => navigate('fee-ledger',{ receiptId:row.record_id },true)),
+      financeScreens.decisionForm(row,() => navigate(destination,null,true)));
     const form = element('form', {},
       select('Decision', 'decision', [['approve','Approve'],['reject','Reject']]),
       field('Decision reason (required for rejection)', 'reason', { minlength: 5, maxlength: 500 }),
@@ -344,11 +389,8 @@ async function loadApprovals(destination='approvals') {
     });
     return element('div', { class: 'entry' },
       element('h3', {}, row.title),
-      empty(row.kind==='payment_reversal' ? row.request_reason :
-        row.kind==='correction' ? 'Proposed title: '+row.correction_title+' · '+row.request_reason : 'Initial approval'),
-      row.kind!=='payment_reversal' ? action('Open record',() => navigate(row.office,row.record_id)) :
-        row.correction_title==='bank_payment' ? action('Review bank payment',() => navigate('bank-reconciliation',{ type:'payment',id:row.record_id },true)) :
-          element('a',{ href:'/api/v1/fee-receipts/'+row.record_id+'/pdf' },'Download receipt PDF'),form);
+      empty(row.kind === 'correction' ? 'Proposed title: ' + row.correction_title + ' · ' + row.request_reason : 'Initial approval'),
+      action('Open record', () => navigate(row.office, row.record_id)), form);
   });
   return list;
 }
@@ -551,10 +593,14 @@ const admissionsScreens = admissionsUI({
   has, navigate, currentUser: () => app.user, prepareChallenge, showWorkspace, loadApprovals
 });
 
+const financeScreens = financeUI({ element,api,notice,field,select,submitForm,submitButton,panel,empty,action,state,
+  appendPages,navigate,versionOptions,has,currentUser:() => app.user,date });
+const enrollmentScreens = enrollmentUI({ element,api,notice,field,select,submitForm,submitButton,panel,empty,action,state,
+  appendPages,navigate,versionOptions,date });
 const loadBank = bankUI({ element,api,action,notice,field,select,submitButton,submitForm,panel,empty,state,
-  appendPages,navigate,versionOptions,has });
+  appendPages,navigate,versionOptions,has,currentUser:() => app.user });
 const loadFeeLedger = feeLedgerUI({ element,api,action,notice,field,select,submitButton,submitForm,panel,empty,state,
-  appendPages,navigate,versionOptions,currentUser:() => app.user });
+  appendPages,navigate,versionOptions,currentUser:() => app.user,adjustmentControl:financeScreens.adjustmentControl });
 
 const adminTabs = ['users','masters','fees','rules','audit'];
 function adminLayout(tab,content) {
@@ -577,6 +623,8 @@ function possibleTabs() {
     has('reports.admissions.aggregate') && 'reports', has('retention.read') && 'retention',
     has('users.manage') && 'administration', has('rules.approve') && !has('users.manage') && 'rules',has('rules.approve') && !has('users.manage') && 'fees',
     has('admissions.read') && 'admissions', (has('accounts.read') || has('fees.own.read') || has('fees.linked.read')) && 'fee-ledger', (has('payments.candidates') || has('audit.read')) && 'bank-reconciliation', has('accounts.read') && 'accounts',
+    has('reports.collection.aggregate') && 'collection',has('accounting_journal.export') && 'accounting-journals',
+    has('accounts.read') && 'finance-approvals',has('timetable.draft') && 'timetable-handoffs',
     (has('admissions.approve') || has('accounts.approve')) && 'approvals',
     (has('system.jobs') || has('admissions.jobs') || has('accounts.jobs')) && 'jobs',
     has('admissions.history') && !has('users.manage') && 'audit'
@@ -591,24 +639,31 @@ async function navigate(tab, record = null, focus = false) {
   const isAdmin = has('users.manage') && (adminTabs.includes(tab) || tab==='administration');
   const activeTab = tab==='administration' ? 'users' : tab;
   $('#page-title').textContent = isAdmin ? 'Administration' : ['my-applications','fee-ledger'].includes(tab) && has('applications.own.read') ? applicantText(labels[tab]) : labels[tab];
-  for (const link of $('#navigation').children) {
+  for (const link of $('#navigation').querySelectorAll('a')) {
     if (link.hash === '#' + (isAdmin ? 'administration' : tab)) link.setAttribute('aria-current','page');
     else link.removeAttribute('aria-current');
   }
   view.setAttribute('aria-busy','true');
-  view.replaceChildren(empty(tab==='my-applications' && applicantLanguage()==='hi' ? 'लोड हो रहा है…' : 'Loading…'));
+  view.replaceChildren(element('div',{ class:'view-loading',role:'status' },
+    element('span',{ class:'loading-indicator','aria-hidden':'true' }),
+    tab==='my-applications' && applicantLanguage()==='hi' ? 'लोड हो रहा है…' : 'Loading…'));
   try {
-    const loaders = { approvals:loadApprovals,jobs:loadJobs,users:loadUsers,audit:loadAudit,'fee-ledger':loadFeeLedger,'bank-reconciliation':loadBank,...admissionsScreens };
+    const loaders = { approvals:loadApprovals,jobs:loadJobs,users:loadUsers,audit:loadAudit,'fee-ledger':loadFeeLedger,'bank-reconciliation':loadBank,
+      collection:financeScreens.collection,'finance-approvals':financeScreens.approvals,'accounting-journals':financeScreens.journals,
+      'student-record':enrollmentScreens.student,'timetable-handoffs':enrollmentScreens.handoffs,...admissionsScreens };
     const content = tab==='overview' && !has('overview.read')
       ? panel('Your access',empty('Your current roles have no office work in this workspace.'))
       : ['admissions','accounts'].includes(tab) ? await (record ? loadRecord(tab,record) : loadOffice(tab)) : await loaders[activeTab](record);
     if (sequence !== app.sequence || !app.user) return;
-    view.replaceChildren(isAdmin ? adminLayout(activeTab,content) : content);
+    const screen = isAdmin ? adminLayout(activeTab,content) : content;
+    screen.classList.add('view-enter');
+    view.replaceChildren(screen);
     if (focus) $('#page-title').focus();
   } catch (error) {
     if (sequence !== app.sequence || !app.user) return;
-    view.replaceChildren(action('Try again', () => navigate(tab, record, focus)));
+    view.replaceChildren(panel('Unable to load this page',action('Try again', () => navigate(tab, record, focus))));
     notice(error.message, true);
+    if (focus) $('#page-title').focus();
   } finally {
     if (sequence === app.sequence) view.removeAttribute('aria-busy');
   }
@@ -619,6 +674,7 @@ function showSignIn(message = '') {
   app.user = null;
   app.record = null;
   view.replaceChildren();
+  closeMenu();
   $('#layout').classList.remove('active');
   $('#rail').hidden = true;
   $('#workspace').hidden = true;
@@ -644,25 +700,42 @@ async function showWorkspace(user) {
   $('#rail').lang = $('#workspace').lang;
   $('#section-label').textContent = t(applicant ? 'Applicant workspace' : 'Staff workspace');
   $('#organization').textContent = user.organization.name;
+  $('#workspace-date').hidden = applicant;
+  if (!applicant) $('#workspace-date-label').textContent = new Intl.DateTimeFormat('en-IN',{
+    dateStyle:'long',timeZone:user.organization.timezone ?? 'Asia/Kolkata'
+  }).format(new Date());
+  menu.querySelector('span').textContent = applicant && applicantLanguage()==='hi' ? 'मेनू' : 'Menu';
   const current = possibleTabs();
   if (!current.length) current.push('overview');
-  $('#navigation').replaceChildren(...current.map(tab => {
-    const link = element('a', { href: '#' + tab }, t(labels[tab]));
+  const makeLink = tab => {
+    const link = element('a', { href: '#' + tab }, icon(navIcons[tab]),element('span',{},t(labels[tab])));
     link.addEventListener('click', event => {
       event.preventDefault();
       history.replaceState(null, '', '#' + tab);
       void navigate(tab, null, true);
+      if (menu.getAttribute('aria-expanded') === 'true' && menu.getClientRects().length) $('#page-title').focus();
+      closeMenu();
     });
-    return link;
-  }));
-  $('#identity').replaceChildren(element('div', {}, element('strong', {}, user.name),
-    element('div', { class: 'small' }, user.roles.map(role => roleNames[role] ?? role).join(', '))),
-  action(t('Sign out'), async () => {
+    return element('li',{},link);
+  };
+  $('#navigation').replaceChildren(...(applicant ? [element('ul',{ class:'nav-links' },current.map(makeLink))]
+    : navGroups.map(([label,tabs]) => {
+      const visible = tabs.filter(tab => current.includes(tab));
+      return visible.length ? element('div',{ class:'nav-group' },element('p',{ class:'nav-label' },label),
+        element('ul',{ class:'nav-links' },visible.map(makeLink))) : null;
+    }).filter(Boolean)));
+  const initials = user.name.trim().split(/\s+/u).slice(0,2).map(word => Array.from(word)[0]).join('').toLocaleUpperCase();
+  const logout = action(t('Sign out'), async () => {
     await api('/auth/logout', { method: 'POST', data: {} });
     history.replaceState(null, '', '/');
     showSignIn('Signed out.');
     $('#signin-form [name=organization]').focus();
-  }));
+  },'sign-out');
+  logout.prepend(icon('logout'));
+  $('#identity').replaceChildren(element('div',{ class:'identity-person' },
+    element('span',{ class:'identity-avatar','aria-hidden':'true' },initials),
+    element('div',{},element('strong',{},user.name),
+      element('div',{ class:'small' },user.roles.map(role => roleNames[role] ?? role).join(', ')))),logout);
   const hash = location.hash.slice(1);
   const allowedHash = current.includes(hash) || (has('users.manage') && adminTabs.includes(hash));
   await navigate(allowedHash ? hash : current[0],null,true);

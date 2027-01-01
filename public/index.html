@@ -4,7 +4,9 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="light">
+  <meta name="theme-color" content="#191624">
   <title>Campus Intelligence</title>
+  <link rel="icon" href="/campus-mark.svg" type="image/svg+xml">
   <link rel="stylesheet" href="/styles.css">
   <script type="module" src="/workspace.js"></script>
 </head>
@@ -12,27 +14,33 @@
   <a class="skip" href="#main">Skip to main content</a>
   <div class="layout" id="layout">
     <aside class="rail" id="rail" hidden>
-      <a href="/" class="wordmark"><span class="mark" aria-hidden="true">CI</span><span>Campus Intelligence</span></a>
-      <p id="organization" class="institution"></p>
-      <nav id="navigation" aria-label="Office workspace"></nav>
-      <div class="identity" id="identity"></div>
+      <div class="rail-top">
+        <a href="/" class="wordmark"><img class="mark" src="/campus-mark.svg" width="40" height="40" alt=""><span>Campus<br>Intelligence</span></a>
+        <button type="button" id="workspace-menu" class="rail-toggle" aria-expanded="false" aria-controls="rail-body">
+          <svg class="icon" aria-hidden="true"><use href="/icons.svg#menu"></use></svg><span>Menu</span>
+        </button>
+      </div>
+      <div class="rail-body" id="rail-body">
+        <div class="institution">
+          <svg class="icon" aria-hidden="true"><use href="/icons.svg#campus"></use></svg>
+          <span id="organization"></span>
+        </div>
+        <nav id="navigation" aria-label="Office workspace"></nav>
+        <div class="identity" id="identity"></div>
+      </div>
     </aside>
     <main id="main" tabindex="-1">
       <div class="auth-shell" id="signin">
-        <div class="auth-brand">
-          <span class="mark" aria-hidden="true">CI</span>
-          <div>
-            <div class="brand-title">Campus Intelligence</div>
-            <p class="brand-context">Staff workspace</p>
-          </div>
-        </div>
         <div class="auth-content">
           <form method="post" id="signin-form">
-            <h1>Sign in</h1>
+            <div class="auth-heading">
+              <h1>Staff sign-in</h1>
+              <p class="muted">Use your organization ID and staff credentials.</p>
+            </div>
             <label>Organization <input name="organization" autocomplete="organization" autocapitalize="none" required pattern="[a-z0-9][a-z0-9\-]{0,62}"></label>
             <label>Email <input name="email" type="email" autocomplete="username" required maxlength="254"></label>
             <label>Password <input name="password" type="password" autocomplete="current-password" required maxlength="128"></label>
-            <button class="primary" type="submit">Sign in</button>
+            <button class="primary" type="submit">Sign in <svg class="icon" aria-hidden="true"><use href="/icons.svg#arrow-right"></use></svg></button>
           </form>
           <form method="post" id="invite-form" hidden>
             <h1>Accept invitation</h1>
@@ -40,20 +48,54 @@
             <p class="muted">Use at least 12 characters.</p>
             <button class="primary" type="submit">Set password</button>
           </form>
-          <button type="button" class="public-link" id="open-public-admissions">Enquire or apply</button>
+          <button type="button" class="public-link" id="open-public-admissions">
+            <svg class="icon" aria-hidden="true"><use href="/icons.svg#applications"></use></svg>
+            Enquire or apply
+            <svg class="icon" aria-hidden="true"><use href="/icons.svg#arrow-up-right"></use></svg>
+          </button>
           <div id="public-admissions" hidden></div>
           <p class="feedback" id="auth-status" role="status"></p>
+        </div>
+        <div class="auth-art" id="auth-art">
+          <div class="auth-brand">
+            <img class="mark" src="/campus-mark.svg" width="40" height="40" alt="">
+            <span>Campus Intelligence</span>
+          </div>
+          <div class="auth-art-copy">
+            <p>Campus operations,<br>in one place.</p>
+            <span>Admissions, finance and campus records</span>
+          </div>
         </div>
       </div>
       <div class="workspace" id="workspace" hidden>
         <header class="workspace-header">
-          <p class="overline" id="section-label">Staff workspace</p>
-          <h1 id="page-title" tabindex="-1"></h1>
+          <div>
+            <p class="overline" id="section-label">Staff workspace</p>
+            <h1 id="page-title" tabindex="-1"></h1>
+          </div>
+          <div class="workspace-date" id="workspace-date" hidden>
+            <svg class="icon" aria-hidden="true"><use href="/icons.svg#calendar"></use></svg>
+            <span id="workspace-date-label"></span>
+          </div>
         </header>
         <p id="feedback" class="feedback" role="status"></p>
         <section id="content" aria-labelledby="page-title"></section>
       </div>
     </main>
   </div>
+  <template id="campus-scene">
+    <campus-preview class="campus-scene">
+      <img src="/campus-model.webp" width="1280" height="853" alt="" decoding="async">
+      <div class="campus-model-controls" role="group" aria-label="Campus model controls" hidden>
+        <span>3D campus</span>
+        <button type="button" data-turn="left" aria-label="Rotate campus model left">
+          <svg class="icon" aria-hidden="true"><use href="/icons.svg#arrow-left"></use></svg>
+        </button>
+        <button type="button" data-turn="right" aria-label="Rotate campus model right">
+          <svg class="icon" aria-hidden="true"><use href="/icons.svg#arrow-right"></use></svg>
+        </button>
+      </div>
+    </campus-preview>
+  </template>
 </body>
 </html>
