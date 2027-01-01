@@ -1012,3 +1012,31 @@ button.bank-queue-row {
   .collection-totals { grid-template-columns: 1fr; }
   .collection-totals > div + div { border-inline-start: 0; border-block-start: 1px solid var(--line); }
 }
+
+.gateway-checkout { max-inline-size: 44rem; }
+.gateway-checkout > button { justify-self: start; }
+.gateway-checkout .fee-lines dd {
+  flex: 0 1 auto;
+  min-inline-size: 0;
+  text-align: end;
+  overflow-wrap: anywhere;
+}
+.finance-age {
+  display: grid;
+  gap: .75rem;
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+.finance-age li {
+  display: grid;
+  grid-template-columns: minmax(5rem, .6fr) minmax(3rem, 1.5fr) minmax(5.5rem, auto);
+  align-items: center;
+  column-gap: .75rem;
+}
+.finance-age meter { width: 100%; }
+.finance-age small { grid-column: 3; }
+@media (max-width: 440px) {
+  .finance-inline { flex-wrap: wrap; }
+  .finance-age li { column-gap: .45rem; }
+}

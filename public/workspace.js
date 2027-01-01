@@ -13,7 +13,7 @@ const authStatus = $('#auth-status');
 const app = { user: null, challenge: null, invitation: null, tab: null, record: null, sequence: 0, fieldSequence: 0 };
 const labels = {
   admissions: 'Admissions', accounts: 'Accounts', 'fee-ledger': 'Fee ledger', 'bank-reconciliation':'Bank reconciliation', approvals: 'Approvals', jobs: 'Jobs and alerts',
-  collection:'Collections', 'accounting-journals':'Accounting journals', 'finance-approvals':'Finance approvals',
+  collection:'Collections', 'accounting-journals':'Accounting journals', 'legacy-imports':'Legacy imports', 'payment-checkout':'Payment checkout', 'finance-approvals':'Finance approvals',
   'student-record':'Student record','timetable-handoffs':'Timetable handoffs',
   users: 'Users', audit: 'History', overview: 'Overview', administration: 'Administration',
   enquiries: 'Enquiries', applications: 'Applications', 'my-applications': 'My applications',
@@ -28,13 +28,13 @@ const roleNames = {
 const navGroups = [
   ['Workspace', ['overview','my-applications']],
   ['Admissions', ['enquiries','applications','admissions','reports']],
-  ['Finance', ['fee-ledger','bank-reconciliation','collection','finance-approvals','accounting-journals','accounts']],
+  ['Finance', ['fee-ledger','bank-reconciliation','collection','finance-approvals','accounting-journals','legacy-imports','accounts']],
   ['Operations', ['timetable-handoffs','approvals','jobs','administration','rules','fees','audit','retention']]
 ];
 const navIcons = {
   overview:'overview','my-applications':'applications',enquiries:'enquiries',applications:'applications',
   admissions:'admissions',reports:'reports','fee-ledger':'ledger','bank-reconciliation':'bank',accounts:'accounts',
-  collection:'reports','accounting-journals':'ledger','finance-approvals':'approvals','timetable-handoffs':'applications',
+  collection:'reports','accounting-journals':'ledger','finance-approvals':'approvals','legacy-imports':'history','timetable-handoffs':'applications',
   approvals:'approvals',jobs:'jobs',administration:'settings',rules:'settings',fees:'ledger',audit:'history',retention:'retention'
 };
 const menu = $('#workspace-menu');
@@ -624,7 +624,7 @@ function possibleTabs() {
     has('users.manage') && 'administration', has('rules.approve') && !has('users.manage') && 'rules',has('rules.approve') && !has('users.manage') && 'fees',
     has('admissions.read') && 'admissions', (has('accounts.read') || has('fees.own.read') || has('fees.linked.read')) && 'fee-ledger', (has('payments.candidates') || has('audit.read')) && 'bank-reconciliation', has('accounts.read') && 'accounts',
     has('reports.collection.aggregate') && 'collection',has('accounting_journal.export') && 'accounting-journals',
-    has('accounts.read') && 'finance-approvals',has('timetable.draft') && 'timetable-handoffs',
+    has('accounts.read') && 'finance-approvals',has('legacy_exchange.import') && 'legacy-imports',has('timetable.draft') && 'timetable-handoffs',
     (has('admissions.approve') || has('accounts.approve')) && 'approvals',
     (has('system.jobs') || has('admissions.jobs') || has('accounts.jobs')) && 'jobs',
     has('admissions.history') && !has('users.manage') && 'audit'
@@ -648,7 +648,7 @@ async function navigate(tab, record = null, focus = false) {
     element('span',{ class:'loading-indicator','aria-hidden':'true' }),
     tab==='my-applications' && applicantLanguage()==='hi' ? 'लोड हो रहा है…' : 'Loading…'));
   try {
-    const loaders = { approvals:loadApprovals,jobs:loadJobs,users:loadUsers,audit:loadAudit,'fee-ledger':loadFeeLedger,'bank-reconciliation':loadBank,
+    const loaders = { approvals:loadApprovals,jobs:loadJobs,users:loadUsers,audit:loadAudit,'fee-ledger':loadFeeLedger.load,'payment-checkout':loadFeeLedger.checkout,'legacy-imports':financeScreens.legacyImports,'bank-reconciliation':loadBank,
       collection:financeScreens.collection,'finance-approvals':financeScreens.approvals,'accounting-journals':financeScreens.journals,
       'student-record':enrollmentScreens.student,'timetable-handoffs':enrollmentScreens.handoffs,...admissionsScreens };
     const content = tab==='overview' && !has('overview.read')
@@ -738,7 +738,13 @@ async function showWorkspace(user) {
       element('div',{ class:'small' },user.roles.map(role => roleNames[role] ?? role).join(', ')))),logout);
   const hash = location.hash.slice(1);
   const allowedHash = current.includes(hash) || (has('users.manage') && adminTabs.includes(hash));
-  await navigate(allowedHash ? hash : current[0],null,true);
+  const sandboxOrder = new URLSearchParams(location.search).get('sandbox-order');
+  if (sandboxOrder && /^[-a-f0-9]{36}$/i.test(sandboxOrder)
+    && ['gateway.applicant.start','gateway.own.start','gateway.linked.start'].some(has)) {
+    await navigate('payment-checkout',sandboxOrder,true);
+  } else {
+    await navigate(allowedHash ? hash : current[0],null,true);
+  }
 }
 
 submitForm($('#signin-form'), async (data, form) => {

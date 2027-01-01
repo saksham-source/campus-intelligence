@@ -6,7 +6,7 @@ const dayFormat = new Intl.DateTimeFormat('en-IN',{ dateStyle:'medium',timeZone:
 export const money = paise => moneyFormat.format(paise/100);
 const day = value => dayFormat.format(new Date(value+'T00:00:00Z'));
 const methods = [['bank_transfer','Bank transfer'],['cash','Cash'],['card','Card']];
-const methodName = value => ({ credit:'Credit application',legacy:'Earlier receipt' })[value] ?? methods.find(([key]) => value===key)?.[1] ?? value;
+const methodName = value => ({ credit:'Credit application',legacy:'Earlier receipt',gateway:'Sandbox gateway' })[value] ?? methods.find(([key]) => value===key)?.[1] ?? value;
 
 export function rupeesToPaise(value) {
   if (!/^\d{1,9}(\.\d{1,2})?$/.test(value)) return 0;
@@ -275,6 +275,41 @@ export function feeLedgerUI(ui) {
     return panel('Recorded corrections',list);
   }
 
+  async function startSandbox(plan,row) {
+    const data = { instalment_number:row.number };
+    const order = await api('/fee-plans/'+plan.id+'/gateway-orders',{
+      method:'POST',data,key:crypto.randomUUID()
+    });
+    history.replaceState(null,'',order.payment_link);
+    await navigate('payment-checkout',order.id,true);
+  }
+
+  async function checkout(id) {
+    const order = await api('/gateway-orders/'+id);
+    const messages = {
+      awaiting_payment:'This sandbox uses synthetic funds. Confirm to simulate a provider payment.',
+      verifying:'The provider is verifying the payment. Check again before paying the instalment.',
+      paid:'Payment confirmed. Your receipt is ready.',
+      review:'Accounts is reviewing the provider response. Keep the payment reference.',
+      expired:'The payment link has expired. Check the current balance in the ledger.'
+    };
+    const back = action('Back to fee ledger',() => {
+      history.replaceState(null,'','/');
+      return navigate('fee-ledger',order.plan_id,true);
+    });
+    return el('div',{ class:'stack gateway-checkout' },back,
+      panel('Sandbox payment',el('p',{ role:'status' },messages[order.status]),
+        el('dl',{ class:'fee-lines' },definition('Instalment',String(order.instalment_number)),
+          definition('Amount',money(order.amount_paise)),definition('Payment reference',order.reference)),
+        el('div',{ class:'controls' },
+          order.status==='awaiting_payment' && action('Simulate payment',async () => {
+            await api('/gateway-orders/'+id+'/simulated-capture',{ method:'POST',data:{} });
+            await navigate('payment-checkout',id,true);
+          },'primary'),
+          order.status==='verifying' && action('Check payment status',() => navigate('payment-checkout',id,true)),
+          order.receipt_id && action('View receipt',() => navigate('fee-ledger',{ receiptId:order.receipt_id,planId:order.plan_id },true)))));
+  }
+
   async function ledger(id) {
     const plan = await api('/fee-plans/'+id);
     const list = el('ul',{ class:'fee-receipt-list' });
@@ -299,7 +334,8 @@ export function feeLedgerUI(ui) {
           definition('Demand',money(row.amount_paise)),definition('Applied',money(row.paid_paise)),
           row.waived_paise>0 ? definition('Waived',money(row.waived_paise)) : null,
           definition('Outstanding',money(row.balance_paise))),
-        el('progress',{ value:row.paid_paise,max:row.amount_paise || 1,'aria-label':'Instalment '+row.number+' applied' })))));
+        el('progress',{ value:row.paid_paise,max:row.amount_paise || 1,'aria-label':'Instalment '+row.number+' applied' }),
+        plan.can_pay && row.balance_paise>0 && action('Pay instalment '+row.number,() => startSandbox(plan,row))))));
     const terms = plan.terms;
     const snapshot = panel('Approved fee structure',el('dl',{ class:'fee-lines' },
       ...terms.lines.map(line => definition(line.label,money(line.amount_paise))),
@@ -365,7 +401,7 @@ export function feeLedgerUI(ui) {
       panel('Fee plans',form,results));
   }
 
-  return async location => {
+  async function load(location) {
     if (!location) return list();
     if (typeof location==='string') return ledger(location);
     const receipt = await api('/fee-receipts/'+location.receiptId);
@@ -373,5 +409,6 @@ export function feeLedgerUI(ui) {
     return panel(receipt.receipt_no,open,
       el('a',{ href:'/api/v1/fee-receipts/'+receipt.id+'/pdf',download:'' },'Download receipt PDF'),
       receipt.plan_id ? action('Open fee ledger',() => navigate('fee-ledger',receipt.plan_id,true)) : null);
-  };
+  }
+  return { load,checkout };
 }

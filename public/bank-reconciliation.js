@@ -275,7 +275,26 @@ export function bankUI(ui) {
     const results = el('div',{ class:'bank-list','aria-live':'polite' });
     const lookup = el('form',{ class:'bank-filter' },
       field('Find a name, application or student number','q',{ type:'search',maxlength:120 }),submitButton('Search'));
-    const allocate = el('form',{ class:'stack' },working,verification(),
+    const draftNote = action('Draft note from match evidence',() => {
+      const input = allocate.elements.verification_note;
+      if (input.value) {
+        notice('Clear the current note to generate a new draft.',true);
+        input.focus();
+        return;
+      }
+      const descriptions = chosen.map(row => {
+        const reasons = row.reasons;
+        if (!reasons) return row.application_no+' instalment '+row.instalment_number;
+        const indicators = [reasons.amount && 'amount',reasons.reference && 'reference',
+          reasons.name && 'payer name',reasons.date && 'date'].filter(Boolean);
+        return row.application_no+' instalment '+row.instalment_number+
+          (indicators.length ? ' has '+indicators.join(', ')+' evidence' : ' needs source verification');
+      });
+      input.value = ('Score review: '+descriptions.join('. ')+'.').slice(0,300);
+      input.focus();
+      notice('Review the draft against the bank narration and supporting evidence before saving.');
+    });
+    const allocate = el('form',{ class:'stack' },working,verification(),draftNote,
       el('label',{ class:'choice' },el('input',{ type:'checkbox',required:'' }),
         'I checked the source and approve these allocations.'),
       submitButton('Confirm and issue receipts'));

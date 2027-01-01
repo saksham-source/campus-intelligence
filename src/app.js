@@ -1,3 +1,6 @@
+import { financePlanningRoutes } from './finance-planning.js';
+import { legacyExchangeRoutes } from './legacy-exchange.js';
+import { paymentGatewayRoutes, paymentWebhook } from './payment-gateway.js';
 import { decidePaymentApproval, paymentAdjustmentRoutes, withdrawPaymentApproval } from './fee-reversal-workflow.js';
 import { receiptRoutes } from './fee-receipts.js';
 import { randomUUID } from 'node:crypto';
@@ -94,6 +97,7 @@ export function createApp({ pool, settings, storage, report = () => {}, register
     res.set('Cache-Control', 'no-store');
     next();
   });
+  paymentWebhook(api,{ pool,settings });
   api.use(express.json({ limit: '32kb', inflate: false }));
   authRoutes(api, { pool, settings, dummyHash: hashPassword(token()) });
   registerSessionRoutes(api, secure, settings);
@@ -109,9 +113,12 @@ export function createApp({ pool, settings, storage, report = () => {}, register
   applicationRoutes(api, secure, settings, documentView);
   admissionDecisionRoutes(api, secure, settings);
   feeLedgerRoutes(api, secure, settings);
+  paymentGatewayRoutes(api, secure, settings);
   receiptRoutes(api, secure);
   paymentAdjustmentRoutes(api, secure, settings);
   financeReportRoutes(api, secure, settings);
+  financePlanningRoutes(api, secure);
+  legacyExchangeRoutes(api, secure, settings, scanBankStatement);
   enrollmentWorkspaceRoutes(api, secure, settings);
   financeCorrectionRoutes(api, secure, settings);
   bankRoutes(api, secure, settings, rawFiles, scanBankStatement, bankReceiptDate);

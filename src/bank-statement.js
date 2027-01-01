@@ -22,7 +22,7 @@ function badRows(rows, count, message = 'Check the highlighted statement rows.')
 }
 
 // A record starts on its physical line, including when a quoted field spans lines.
-function* records(text) {
+export function* csvRecords(text) {
   let line = 1;
   let start = 1;
   let field = '';
@@ -79,7 +79,7 @@ export function parseStatement(bytes, { today, opening, closing }) {
     }
     throw badRows(errors, first, 'The statement contains unsupported control characters.');
   }
-  const parsed = records(text);
+  const parsed = csvRecords(text);
   const header = parsed.next().value;
   if (header?.invalid || header?.fields.join(',') !== statementHeader) {
     throw badRows([1], 1, 'The CSV header must match the bank statement template.');

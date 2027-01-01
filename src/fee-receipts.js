@@ -4,13 +4,13 @@ import { one } from './db.js';
 import { missing, parse, uuid } from './errors.js';
 import { allows } from './permissions.js';
 
-export async function guardianCanRead(db, ctx, plan) {
+export async function guardianCanRead(db, ctx, plan, capability = 'fees.linked.read') {
   if (!ctx.grants.some(grant => grant.role==='guardian')) return false;
   const link = await one(db,`SELECT g.guardian_id FROM fee_guardian_access g
     JOIN section_enrollments e ON e.application_id=$2
     JOIN students s ON s.id=e.student_id AND s.user_id=g.authorized_by
     WHERE g.plan_id=$1 AND g.guardian_id=$3`,[plan.plan_id ?? plan.id,plan.application_id,ctx.actorId]);
-  return Boolean(link && allows(ctx,'fees.linked.read',{
+  return Boolean(link && allows(ctx,capability,{
     ...plan,guardian_user_id:ctx.actorId,guardian_link_verified:true,guardian_link_active:true,topic_allowed:true
   }));
 }

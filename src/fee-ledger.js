@@ -1,3 +1,4 @@
+import { canStartGateway } from './gateway-permissions.js';
 import { z } from 'zod';
 import { enrollmentState, lockAdmissionForPayment, lockFinanceCampus } from './admission-enrollment.js';
 import { flagFinance } from './admission-status.js';
@@ -25,7 +26,6 @@ const search = page.extend({ q:z.string().trim().max(120).optional() });
 const planSelect = `SELECT p.id,p.application_id,p.terms,p.fee_structure_id,p.collectible_at,p.closed_at,p.ledger_version AS version,
   a.organization_id,a.campus_id,a.department_id,a.owner_id,a.status,a.application_no,a.full_name,
   c.name AS campus,s.name AS section,e.student_id,student.student_no,student.user_id AS student_user_id,
-  (e.student_id IS NOT NULL AND a.status='enrolled') AS enrollment_active,
   (e.student_id IS NOT NULL AND a.status='enrolled') AS enrollment_active,
   EXISTS (SELECT FROM fee_records legacy WHERE legacy.organization_id=a.organization_id AND legacy.application_id=a.id
     AND legacy.payment_id IS NULL AND legacy.amount_paise>0 AND NOT EXISTS (
@@ -203,7 +203,7 @@ export async function postBankAllocation(db,ctx,settings,bank,target,note,shared
   return receipt;
 }
 
-async function finalizePosting(db,ctx,plan,app,paymentId,receipt,demands,allocations,credit) {
+export async function finalizePosting(db,ctx,plan,app,paymentId,receipt,demands,allocations,credit) {
   await lockLedger(db,paymentId,[plan.id]);
   await db.query(`INSERT INTO fee_allocations (organization_id,payment_id,plan_id,instalment_number,amount_paise)
     SELECT $1,$2,$3,x.number,x.amount_paise FROM jsonb_to_recordset($4) AS x(number smallint,amount_paise bigint)`,
@@ -366,6 +366,7 @@ export function feeLedgerRoutes(router,secure,settings) {
       today:plan.today,terms:plan.terms,version:plan.version,instalments,
       paid_paise:paid,fee_income_paid_paise:paid-depositPaid,deposit_paid_paise:depositPaid,unapplied_credit_paise:Number(credits.total)+Number(legacyCredit.total),
       balance_paise:instalments.reduce((sum,row) => sum+row.balance_paise,0),
+      can_pay:canPost(plan) && await canStartGateway(db,ctx,plan,settings),
       can_post:canPost(plan) && allows(ctx,'payments.allocate',plan),
       can_request_adjustment:allows(ctx,'payment_adjustments.request',plan) };
   }));
@@ -428,9 +429,14 @@ export function feeLedgerRoutes(router,secure,settings) {
   router.post('/fee-plans/:id/credits/:credit/applications',secure((db,ctx,req) => applyCredit(db,ctx,req,settings)));
 
   router.put('/fee-plans/:id/guardian-access/:guardian',secure(async (db,ctx,req) => {
-    const plan = await findPlan(db,parse(uuid,req.params.id));
+    let plan = await findPlan(db,parse(uuid,req.params.id));
     const guardian = parse(uuid,req.params.guardian);
     const { authorized } = parse(z.strictObject({ authorized:z.boolean() }),req.body);
+    if (!plan.enrollment_active || !(allows(ctx,'fees.own.read',plan) || allows(ctx,'applications.own.read',plan))) {
+      throw forbidden(planType,plan.id);
+    }
+    await lockAdmissionForPayment(db,plan.application_id);
+    plan = await findPlan(db,plan.id);
     if (!plan.enrollment_active || !(allows(ctx,'fees.own.read',plan) || allows(ctx,'applications.own.read',plan))) {
       throw forbidden(planType,plan.id);
     }

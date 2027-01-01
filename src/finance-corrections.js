@@ -5,6 +5,8 @@ import { getActiveGrants } from './auth.js';
 import { one } from './db.js';
 import { checkVersion, forbidden, missing, page, paginate, parse, Problem, reason, uuid, wantedVersion } from './errors.js';
 import { feeDemands, findPlan, lockLedger } from './fee-ledger.js';
+import { isSandboxTenant } from './gateway-permissions.js';
+import { AdapterFailure, publish } from './jobs.js';
 import { idempotent } from './idempotency.js';
 import { allows, requireIndependentApprover, requirePermissionScopes, requireResourcePermission, scopeSQL } from './permissions.js';
 
@@ -22,10 +24,12 @@ const decisionSchema = z.discriminatedUnion('decision',[
   z.strictObject({ decision:z.literal('reject'),reason })
 ]);
 const select = `SELECT j.*,a.campus_id,a.department_id,a.application_no,a.full_name,
-  u.name AS approver_name,v.name AS requester_name,f.receipt_no,f.id AS receipt_id
+  u.name AS approver_name,v.name AS requester_name,f.receipt_no,f.id AS receipt_id,refund.job_id,job.status AS refund_job_status,
+  job.attempts AS refund_attempts,job.last_error AS refund_last_error
   FROM payment_adjustments j JOIN fee_plans p ON p.id=j.plan_id JOIN applications a ON a.id=p.application_id
   JOIN users u ON u.id=j.approver_id JOIN users v ON v.id=j.requester_id
-  LEFT JOIN fee_receipt_payments linked ON linked.payment_id=j.payment_id LEFT JOIN fee_records f ON f.id=linked.receipt_id`;
+  LEFT JOIN fee_receipt_payments linked ON linked.payment_id=j.payment_id LEFT JOIN fee_records f ON f.id=linked.receipt_id
+  LEFT JOIN gateway_refunds refund ON refund.adjustment_id=j.id LEFT JOIN jobs job ON job.id=refund.job_id`;
 const conflict = message => new Problem(409,'ADJUSTMENT_NOT_AVAILABLE',message);
 const view = (row,ctx) => ({
   id:row.id,kind:row.kind,plan_id:row.plan_id,payment_id:row.payment_id,receipt_no:row.receipt_no,receipt_id:row.receipt_id,
@@ -33,8 +37,11 @@ const view = (row,ctx) => ({
   application_no:row.application_no,full_name:row.full_name,requester_name:row.requester_name,approver_name:row.approver_name,
   request_reason:row.request_reason,decision_reason:row.decision_reason,status:row.status,created_at:row.created_at,
   decided_at:row.decided_at,executed_at:row.executed_at,settlement_reference:row.settlement_reference,
+  refund_route:row.kind==='refund' ? (row.job_id ? 'sandbox_original' : 'finance_review') : undefined,
+  refund_job:row.job_id ? { id:row.job_id,status:row.refund_job_status,attempts:row.refund_attempts,error:row.refund_last_error } : undefined,
   can_decide:row.status==='pending' && allows(ctx,decide,row),
-  can_settle:row.kind==='refund' && row.status==='approved' && allows(ctx,decide,row)
+  can_settle:row.kind==='refund' && row.status==='approved' &&
+    (!row.job_id || row.refund_job_status==='failed') && allows(ctx,decide,row)
 });
 
 async function refundableParts(db,planId,paymentId) {
@@ -106,6 +113,15 @@ export async function decidePaymentAdjustment(db,ctx,req,settings,id) {
     }
     await db.query(`UPDATE payment_adjustments SET status=$2,decision_reason=$3,decided_at=clock_timestamp(),
       executed_at=CASE WHEN $2='executed' THEN clock_timestamp() END,version=version+1 WHERE id=$1`,[id,status,body.reason ?? null]);
+    if (status==='approved') {
+      const order = await one(db,'SELECT id FROM gateway_orders WHERE payment_id=$1',[row.payment_id]);
+      if (order) {
+        const { job_id } = await publish(db,ctx,{ ...plan,office:'accounts' },'gateway_refund',row.id,
+          'gateway.refund:'+row.id,{ dispatch:true });
+        await db.query(`INSERT INTO gateway_refunds (organization_id,adjustment_id,plan_id,order_id,job_id)
+          VALUES ($1,$2,$3,$4,$5)`,[ctx.organizationId,row.id,row.plan_id,order.id,job_id]);
+      }
+    }
     await audit(db,ctx,'payment_adjustment.'+status,type,id,{ changes:{ kind:row.kind,amount_paise:Number(row.amount_paise) } });
     return view(await one(db,select+' WHERE j.id=$1',[id]),ctx);
   });
@@ -188,32 +204,74 @@ export function financeCorrectionRoutes(router,secure,settings) {
     if (!current) throw missing(type,id);
     const { row,plan } = current;
     const body = parse(z.strictObject({
-      reference:z.string().trim().regex(/^[A-Za-z0-9][A-Za-z0-9 _./-]{2,79}$/),confirm:z.literal(true)
+      reference:z.string().trim().regex(/^[A-Za-z0-9][A-Za-z0-9 _./-]{2,79}$/),confirm:z.literal(true),
+      route:z.enum(['original','alternate']).optional(),reason:reason.optional()
     }),req.body);
     const version = wantedVersion(req);
     return idempotent(db,ctx,req,settings,'finance.settlement:'+id,{ body,version },async () => {
       checkVersion(version,row);
       if (row.kind!=='refund' || row.status!=='approved') throw conflict('Only an approved refund can be recorded as paid.');
-      const parts = await eligible(db,plan,row,row.id);
-      await db.query("SELECT pg_advisory_xact_lock(hashtextextended($1||':refund:'||lower($2),0))",[ctx.organizationId,body.reference]);
-      if (await one(db,'SELECT id FROM payment_adjustments WHERE lower(settlement_reference)=lower($1)',[body.reference])) {
-        throw conflict('This settlement reference has already been recorded.');
+      if (row.job_id && row.refund_job_status!=='failed') throw conflict('The original-route refund is still being processed.');
+      if (row.job_id && await one(db,'SELECT adjustment_id FROM sandbox_provider_refunds WHERE adjustment_id=$1',[id])) {
+        throw conflict('The provider already returned this money. Reconcile the original refund.');
       }
-      let remaining = Number(row.amount_paise);
-      const entries = [];
-      for (const part of parts) {
-        const amount = Math.min(remaining,Number(part.available));
-        if (amount>0) entries.push({ instalment_number:part.instalment_number,amount_paise:amount });
-        remaining -= amount;
+      if ((row.job_id || body.route==='alternate') && !body.reason) {
+        throw new Problem(422,'REFUND_REVIEW_REASON_REQUIRED','Record the decision for this alternate or failed refund.');
       }
-      await db.query(`INSERT INTO fee_refund_entries (organization_id,adjustment_id,plan_id,instalment_number,amount_paise)
-        SELECT $1,$2,$3,x.instalment_number,x.amount_paise FROM jsonb_to_recordset($4) x(instalment_number smallint,amount_paise bigint)`,
-      [ctx.organizationId,id,row.plan_id,JSON.stringify(entries)]);
-      await db.query(`UPDATE payment_adjustments SET status='executed',executed_at=clock_timestamp(),
-        settlement_reference=$2,version=version+1 WHERE id=$1`,[id,body.reference]);
-      await db.query('UPDATE fee_plans SET ledger_version=ledger_version+1 WHERE id=$1',[row.plan_id]);
-      await audit(db,ctx,'payment_adjustment.executed',type,id,{ changes:{ kind:row.kind,amount_paise:Number(row.amount_paise) } });
+      await settleRefund(db,ctx,plan,row,body.reference,body.route ?? 'original',body.reason);
       return view(await one(db,select+' WHERE j.id=$1',[id]),ctx);
     },{ permanent:true });
   }));
+}
+
+
+async function settleRefund(db,ctx,plan,row,reference,route,note) {
+  const parts = await eligible(db,plan,row,row.id);
+  await db.query("SELECT pg_advisory_xact_lock(hashtextextended($1||':refund:'||lower($2),0))",[ctx.organizationId,reference]);
+  if (await one(db,'SELECT id FROM payment_adjustments WHERE lower(settlement_reference)=lower($1)',[reference])) {
+    throw conflict('This settlement reference has already been recorded.');
+  }
+  let remaining = Number(row.amount_paise);
+  const entries = [];
+  for (const part of parts) {
+    const amount = Math.min(remaining,Number(part.available));
+    if (amount>0) entries.push({ instalment_number:part.instalment_number,amount_paise:amount });
+    remaining -= amount;
+  }
+  if (remaining!==0) throw conflict('The approved amount is no longer refundable.');
+  await db.query(`INSERT INTO fee_refund_entries (organization_id,adjustment_id,plan_id,instalment_number,amount_paise)
+    SELECT $1,$2,$3,x.instalment_number,x.amount_paise FROM jsonb_to_recordset($4) x(instalment_number smallint,amount_paise bigint)`,
+  [ctx.organizationId,row.id,row.plan_id,JSON.stringify(entries)]);
+  await db.query(`UPDATE payment_adjustments SET status='executed',executed_at=clock_timestamp(),
+    settlement_reference=$2,version=version+1 WHERE id=$1`,[row.id,reference]);
+  await db.query('UPDATE fee_plans SET ledger_version=ledger_version+1 WHERE id=$1',[row.plan_id]);
+  await audit(db,ctx,'payment_adjustment.executed',type,row.id,{ changes:{ kind:row.kind,amount_paise:Number(row.amount_paise),route,...(note && { reason:note }) } });
+}
+
+export function gatewayRefundAdapter(settings) {
+  return ({ job,run }) => run(async db => {
+    if (!await isSandboxTenant(db,settings)) throw new AdapterFailure('ADAPTER_UNCONFIGURED');
+    const initial = await one(db,select+' WHERE j.id=$1',[job.object_id]);
+    if (!initial || initial.job_id!==job.id || initial.kind!=='refund') throw new AdapterFailure('MANUAL_REVIEW');
+    if (initial.status==='executed') return;
+    await lockFinanceCampus(db,initial.campus_id);
+    const plan = await findPlan(db,initial.plan_id);
+    await lockAdmissionForPayment(db,plan.application_id);
+    await lockLedger(db,initial.payment_id,[plan.id]);
+    const row = await one(db,select+' WHERE j.id=$1 FOR UPDATE OF j',[initial.id]);
+    if (row.status==='executed') return;
+    if (row.status!=='approved') throw new AdapterFailure('MANUAL_REVIEW');
+
+    const provider = await one(db,`SELECT p.status,p.amount_paise,g.amount_paise AS order_amount
+      FROM gateway_refunds r JOIN gateway_orders g ON g.id=r.order_id
+      LEFT JOIN sandbox_provider_orders p ON p.order_id=g.id WHERE r.adjustment_id=$1`,[row.id]);
+    if (!provider?.status || provider.status==='pending') throw new AdapterFailure('TEMPORARY_UNAVAILABLE');
+    if (provider.status!=='captured' || provider.order_amount!==provider.amount_paise) throw new AdapterFailure('MANUAL_REVIEW');
+
+    const reference = 'SBR-'+row.id.toUpperCase();
+    const ctx = { organizationId:job.organization_id,actorId:job.updated_by,requestId:job.request_id };
+    await db.query(`INSERT INTO sandbox_provider_refunds (organization_id,adjustment_id,amount_paise,reference)
+      VALUES ($1,$2,$3,$4) ON CONFLICT DO NOTHING`,[ctx.organizationId,row.id,row.amount_paise,reference]);
+    await settleRefund(db,ctx,plan,row,reference,'sandbox_original');
+  });
 }

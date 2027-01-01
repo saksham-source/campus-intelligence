@@ -32,7 +32,7 @@ function payer(name,index,variation) {
 const { values } = parseArgs({ options:{
   output:{ type:'string' },lines:{ type:'string',default:'214' },
   with_reference_percent:{ type:'string',default:'45' },name_variation:{ type:'string',default:'high' },
-  repeat_lines:{ type:'string' },wrong_total:{ type:'boolean',default:false }
+  statement_variant:{ type:'string',default:'0' },repeat_lines:{ type:'string' },wrong_total:{ type:'boolean',default:false }
 } });
 if (!values.output) throw new Error('Provide --output with a fixture directory.');
 const count = whole(values.lines,1,150000,'lines');
@@ -40,6 +40,7 @@ const repeats = whole(values.repeat_lines ?? String(Math.min(20,count-1)),0,coun
 const rate = whole(values.with_reference_percent,0,100,'with_reference_percent');
 if (!variants.includes(values.name_variation)) throw new Error('name_variation must be none, low or high.');
 
+const variant = whole(values.statement_variant,0,999,'statement_variant');
 const unique = count-repeats;
 const entries = [];
 const ledger = [
@@ -50,9 +51,9 @@ const ledger = [
 entries.push({ ...caseStudy,targets:[caseStudy.student],scenario:'case_study' });
 const referenceCount = Math.round((unique-1)*rate/100);
 for (let index=1;index<unique;index++) {
-  const application = 'APP-SYN-'+String(index).padStart(6,'0');
-  const amount = 3250000+index*101;
-  const name = names[(index-1)%names.length];
+  const application = (variant ? 'APP-S'+variant+'-' : 'APP-SYN-')+String(index).padStart(6,'0');
+  const amount = 3250000+index*101+variant*137;
+  const name = names[(index-1+variant)%names.length];
   const hasReference = Math.floor(index*referenceCount/(unique-1))!==Math.floor((index-1)*referenceCount/(unique-1));
   const scenario = index===2 ? 'split' : index===3 ? 'excess_credit' : hasReference ? 'strong_reference' : 'weak_reference';
   const targets = [application];
@@ -65,7 +66,7 @@ for (let index=1;index<unique;index++) {
   }
   // Keep one clean name variant for the first available strong match.
   const clean = hasReference && !entries.some(row => row.scenario==='strong_reference');
-  entries.push({ reference:'SYNTH-'+String(index).padStart(6,'0'),payer:clean ? name : payer(name,index,values.name_variation),
+  entries.push({ reference:(variant ? 'SYNTH-'+variant+'-' : 'SYNTH-')+String(index).padStart(6,'0'),payer:clean ? name : payer(name,index+variant,values.name_variation),
     narration:hasReference ? 'UPI '+targets.join(' / ')+' COLLEGE FEE' : 'UPI COLLEGE FEE',
     amount,targets,scenario });
 }

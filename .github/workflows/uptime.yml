@@ -3,16 +3,26 @@ on:
   schedule:
     - cron: "3-58/5 * * * *"
   workflow_dispatch:
+    inputs:
+      health_url:
+        description: HTTPS health endpoint for this run (defaults to DEMO_HEALTH_URL)
+        type: string
+        required: false
 permissions: {}
 jobs:
   check:
-    if: vars.DEMO_HEALTH_URL != ''
+    if: github.event_name == 'workflow_dispatch' || vars.DEMO_HEALTH_URL != ''
     runs-on: ubuntu-latest
     timeout-minutes: 2
     env:
-      DEMO_HEALTH_URL: ${{ vars.DEMO_HEALTH_URL }}
+      DEMO_HEALTH_URL: ${{ inputs.health_url || vars.DEMO_HEALTH_URL }}
     steps:
       - name: Check independently over HTTPS
         run: |
           set -euo pipefail
-          curl --fail --silent --show-error --proto '=https' --max-time 20 --retry 2 "$DEMO_HEALTH_URL"             | jq -e '.status == "ok" and (.checks | .database and .worker and .storage)' > /dev/null
+          if [[ "$DEMO_HEALTH_URL" != https://* ]]; then
+            echo "::error::Provide an HTTPS health_url or set the DEMO_HEALTH_URL repository variable."
+            exit 1
+          fi
+          curl --fail --silent --show-error --proto '=https' --max-time 20 --retry 2 -- "$DEMO_HEALTH_URL" \
+            | jq -e '.status == "ok" and (.checks | .database == true and .worker == true and .storage == true)' > /dev/null

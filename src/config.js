@@ -39,6 +39,8 @@ const envSchema = z.object({
   OFFICIAL_VERIFY_ORGANIZATION: z.uuid().optional(),
   OFFICIAL_VERIFY_APPROVAL: providerReference.optional(),
   OFFICIAL_VERIFY_SOURCE: z.string().trim().min(3).max(120).optional(),
+  PAYMENT_SANDBOX_ORGANIZATION: z.string().regex(/^[a-z0-9][a-z0-9-]{0,62}$/).optional(),
+  PAYMENT_SANDBOX_SIGNING_KEY: key.optional(),
   SENTRY_DSN: z.url().optional()
 });
 
@@ -72,8 +74,16 @@ export function config(env = process.env) {
   if (values.NODE_ENV==='production' && values.DOCUMENT_PROVIDER_FIXTURES) {
     throw new Error('Document provider fixtures are restricted to synthetic environments');
   }
+  const sandboxSlug = values.PAYMENT_SANDBOX_ORGANIZATION;
+  const sandboxKey = values.PAYMENT_SANDBOX_SIGNING_KEY;
+  if (Boolean(sandboxSlug)!==Boolean(sandboxKey) || (sandboxKey && values.NODE_ENV==='production')) {
+    throw new Error('Configure both sandbox variables in a synthetic, non-production environment.');
+  }
+  if (sandboxKey && (sandboxKey===values.SECURITY_KEY || Object.values(fieldKeys).includes(sandboxKey))) {
+    throw new Error('The payment sandbox signing key must be distinct');
+  }
   return {
-    ...values,documentReader,officialVerification,
+    ...values,paymentSandbox:sandboxKey ? { slug:sandboxSlug,key:Buffer.from(sandboxKey,'base64') } : null,documentReader,officialVerification,
     BIND_HOST: values.BIND_HOST ?? (values.NODE_ENV === 'production' ? '0.0.0.0' : '127.0.0.1'),
     securityKey: Buffer.from(values.SECURITY_KEY, 'base64'),
     fieldKeys: new Map(Object.entries(fieldKeys).map(([id, value]) => [id, Buffer.from(value, 'base64')])),

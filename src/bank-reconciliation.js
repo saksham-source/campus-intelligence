@@ -428,11 +428,12 @@ async function allocatePayment(db, ctx, req, settings, receiptDate) {
     const source = { ...openSource(settings,current),organization_id:current.organization_id,
       value_date:current.value_date,amount_paise:Number(current.amount_paise) };
     const pool = await candidatePool(db,settings,current,requirePermissionScopes(ctx,'payments.allocate',paymentType));
-    const selected = candidateRank(settings,source,pool.filter(row => data.allocations.some(
-      allocation => allocation.plan_id===row.plan_id && (!allocation.instalment_number || allocation.instalment_number===row.number))),
-    await gatewayReferences(db,ctx.organizationId));
+    const ranked = candidateRank(settings,source,pool,await gatewayReferences(db,ctx.organizationId));
+    const selected = ranked.filter(row => data.allocations.some(allocation =>
+      allocation.plan_id===row.plan_id && (!allocation.instalment_number || allocation.instalment_number===row.number)));
     return { http:201,body:await applyAllocations(db,ctx,settings,current,targets,'accounts',{
-      verification_note:data.verification_note,allocations:data.allocations,...decisionsFor(selected)
+      verification_note:data.verification_note,allocations:data.allocations,...decisionsFor(selected),alternative_candidates:ranked
+        .filter(row => !selected.includes(row)).slice(0,10).map(evidenceFor)
     },data.verification_note) };
   },{ permanent:true });
 }

@@ -11,9 +11,9 @@ const policies = {
   payment_gateway: { delays: [30, 120, 450, 900, 2100], recovery: 'Check the provider’s status for the original order before retrying.' },
   bank_statement: { delays: [15, 60], recovery: 'Correct the source statement and use the office’s import review.' },
   accounting_journal: { delays: [], recovery: 'Confirm the journal number with Accounts before replaying the exchange.' },
-  legacy_exchange: { delays: [], recovery: 'Review the source rows with Accounts before replaying the exchange.' }
+  legacy_exchange: { delays: [15,60], recovery: 'Review the source rows with Accounts before replaying the exchange.' }
 };
-const builtIn = { 'file.store': 'storage', 'file.delete': 'storage', 'record.approved': 'internal', 'record.corrected': 'internal', first_instalment_paid:'internal', student_enrolled:'internal' };
+const builtIn = { gateway_refund:'payment_gateway', 'file.store': 'storage', 'file.delete': 'storage', 'record.approved': 'internal', 'record.corrected': 'internal', first_instalment_paid:'internal', student_enrolled:'internal' };
 const terminalCodes = new Set(['FILE_REJECTED', 'FILE_UNAVAILABLE', 'ADAPTER_UNCONFIGURED', 'MANUAL_REVIEW', 'BANK_SCOPE_CHANGED']);
 
 export class AdapterFailure extends Error {

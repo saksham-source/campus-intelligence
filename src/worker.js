@@ -1,3 +1,6 @@
+import { legacyImportAdapter } from './legacy-exchange.js';
+import { gatewayRefundAdapter } from './finance-corrections.js';
+import { gatewayCaptureAdapter } from './payment-gateway.js';
 import { enrollmentAdapter } from './admission-enrollment.js';
 import { setTimeout } from 'node:timers/promises';
 import { bankImportAdapter } from './bank-reconciliation.js';
@@ -20,6 +23,9 @@ try {
   const runOnce = makeWorker({
     pool, report, adapters: {
       ...storageAdapters(settings, storage),
+      gateway_refund:gatewayRefundAdapter(settings),
+      payment_gateway:gatewayCaptureAdapter(settings),
+      legacy_exchange:legacyImportAdapter(settings),
       bank_statement:bankImportAdapter(settings),
       // The approval event is available for later modules; the foundation has no downstream side effects.
       'record.approved': async () => {},
