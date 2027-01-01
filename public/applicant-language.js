@@ -13,6 +13,9 @@ const hindi = {
   'Enter your birth date to recover a draft that admissions started for your verified mobile.':
     'अपने सत्यापित मोबाइल के लिए प्रवेश कार्यालय द्वारा शुरू किया गया प्रारूप पाने के लिए जन्म तिथि दर्ज करें।',
   'Back to applications':'आवेदन सूची पर लौटें', 'Application details':'आवेदन का विवरण', 'Submitted value':'जमा किया गया विवरण',
+  'Submit by':'आवेदन जमा करने की अंतिम तारीख', 'Documents due':'दस्तावेज़ जमा करने की अंतिम तारीख',
+  'Deadline passed':'अंतिम तारीख निकल गई',
+  'This intake is closed for draft changes and submission.':'इस सत्र के लिए अब प्रारूप बदल या जमा नहीं कर सकते।',
   'Detail':'विवरण', 'Class 12 result (%)':'कक्षा 12 का परिणाम (%)', 'Result':'परिणाम', 'Category':'श्रेणी',
   'Select a category':'श्रेणी चुनें', 'general':'सामान्य', 'reserved':'आरक्षित',
   'Home address':'घर का पता', 'Street address':'मकान और सड़क का पता', 'City':'शहर', 'State':'राज्य',

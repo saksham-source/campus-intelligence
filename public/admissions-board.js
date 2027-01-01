@@ -46,7 +46,8 @@ export function admissionsBoardUI(ui) {
     const operations = el('div',{ class:'stack' });
     const manage = (row.can_assign || row.can_remind) && action('Assign or remind',async () => {
       const workspace = await api('/applications/'+row.id+'/workspace');
-      operations.replaceChildren(followUp(row,workspace,reload));
+      const controls = followUp(row,workspace,reload);
+      operations.replaceChildren(controls ?? empty('Assignment and reminders are no longer available. Refresh the board.'));
       operations.querySelector('summary,button')?.focus();
     });
     return el('article',{ class:'entry board-card' },
@@ -98,7 +99,7 @@ export function admissionsBoardUI(ui) {
     };
     const reset = action('Clear board filters',async () => {
       for (const input of filter.querySelectorAll('input,select')) input.value='';
-      applied = {};
+      applied = initial.intake ? { intake:initial.intake } : {};
       await render(applied);
     });
     filter.append(reset);
@@ -108,7 +109,9 @@ export function admissionsBoardUI(ui) {
     });
     await render(applied);
     return el('div',{ class:'stack' },
-      panel('Admissions board',initial.intake ? empty('Showing applications for the selected intake.') : null,filter,
+      panel('Admissions board',initial.intake ? el('div',{ class:'controls' },
+        empty('Showing applications for the selected intake.'),
+        action('Show all intakes',() => navigate('applications',null,true))) : null,filter,
         has('admissions.export') ? exportForm('/exports/applications','admissions-applications.csv','Download applications CSV',() => applied) : null),
       content);
   }
@@ -132,7 +135,7 @@ export function admissionsBoardUI(ui) {
       registrar ? empty('Accounts, timetable and Campus Desk data are unavailable here. No previous update is recorded.') : null);
     const stalled = panel('Stalled work',empty('Loading stalled work…'));
     const approvals = panel('Pending approvals',empty('Loading approvals…'));
-    const dashboard = el('div',{ class:'stack' },title,stalled,registrar ? approvals : null,status);
+    const dashboard = el('div',{ class:'stack admissions-overview' },title,stalled,registrar ? approvals : null,status);
     const controls = el('form',{ class:'compact-form' },
       field('Waiting more than (days)','waiting_days_gt',{ type:'number',min:0,max:9999,value:2,required:'' }),
       submitButton('Filter stalled work'));

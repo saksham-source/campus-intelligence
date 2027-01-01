@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { admissionsPurpose, csvDownload, parseFilters, stages } from './admissions-workspace.js';
+import { admissionsPurpose, applicationNextAction, applicationWaitingDays, csvDownload, parseFilters, stages } from './admissions-workspace.js';
 import { audit } from './audit.js';
 import { parse, Problem, uuid } from './errors.js';
 import { permissionScopes, requirePermissionScopes, scopeSQL } from './permissions.js';
@@ -66,14 +66,12 @@ export function overviewRoutes(router,secure) {
     }),req.query);
     const items = (await db.query(`SELECT a.id,a.application_no AS title,'admissions' AS office,a.stage,
       u.name AS owner,a.stage_entered_at AS waiting_since,
-      floor(extract(epoch FROM (statement_timestamp()-a.stage_entered_at))/86400)::int AS waiting_days
+      ${applicationWaitingDays} AS waiting_days,${applicationNextAction} AS next_action
       FROM applications a LEFT JOIN users u ON u.id=a.assigned_to
       WHERE ${scopeSQL('a',1)} AND a.anonymized_at IS NULL AND a.stage IN ('new','documents','review','offered')
-        AND a.stage_entered_at <= statement_timestamp()-($2::int+1)*interval '1 day'
+        AND a.stage_entered_at <= statement_timestamp()-($2::int+1)*interval '24 hours'
       ORDER BY a.stage_entered_at,a.id LIMIT 100`,[admissions,waiting_days_gt])).rows;
-    const next = { new:'Check draft progress',documents:'Review the checklist',review:'Record a registrar decision',
-      offered:'Check offer reply or first instalment' };
-    return { items:items.map(row => ({ ...row,next_action:next[row.stage] })) };
+    return { items };
   }));
 }
 

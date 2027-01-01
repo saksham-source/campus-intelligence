@@ -4,6 +4,7 @@ import { once } from 'node:events';
 import { after, before, test } from 'node:test';
 import { completeAdmissionPayment, lockAdmissionForPayment } from '../src/admission-enrollment.js';
 import { expiryFor, expireDueAdmissions } from '../src/admission-status.js';
+import { applicantWait } from '../src/admissions-workspace.js';
 import { createApp } from '../src/app.js';
 import { config } from '../src/config.js';
 import { connect, one, transaction, verifyRuntimeRole } from '../src/db.js';
@@ -480,6 +481,10 @@ test('AI quota and authenticated request quota apply across concurrent session r
   const blocked = await api(teacher,'/me');
   expect(blocked,429,'RATE_LIMITED');
   assert.equal(blocked.headers.get('retry-after'),'60');
+  const original = { ...teacher,cookies:new Map(teacher.cookies) };
+  expect(await api(teacher,'/auth/logout',{ method:'POST',body:{},csrf:'invalid' }),403,'CSRF_DENIED');
+  expect(await api(teacher,'/auth/logout',{ method:'POST',body:{} }),204);
+  expect(await api(original,'/me'),401,'SESSION_REQUIRED');
 });
 
 test('field encryption binds the ciphertext to its organization, record and field', () => {
@@ -1124,6 +1129,34 @@ test('staff guidance keeps suggested facts separate until officer verification a
   const redacted = expect(await api(admin,'/admin/audit?office=admissions&object='+uploaded.id),200).items;
   assert.ok(redacted.some(row=>row.action==='ai.document_read' && row.changes.redacted));
   assert.doesNotMatch(JSON.stringify(redacted),/Riya Verma|synthetic-success|verified_fields/);
+});
+
+test('wait estimates use completed decisions and skip applications that need applicant action',async () => {
+  await inTenant(malwa,async db => {
+    const source = await one(db,`INSERT INTO intakes (organization_id,campus_id,department_id,programme_id,name,
+      starts_on,opens_on,closes_on,checklist,created_by,updated_by)
+      SELECT organization_id,campus_id,department_id,programme_id,'Synthetic wait test',current_date+90,
+        current_date,current_date+90,ARRAY['mark_sheet'],$2,$2 FROM intakes WHERE id=$1 RETURNING *`,
+    [mainIntake.id,malwa.system_actor_id]);
+    const sample = await one(db,`INSERT INTO applications (organization_id,campus_id,department_id,programme_id,intake_id,
+      status,checklist,created_by,updated_by) VALUES ($1,$2,$3,$4,$5,'eligible',ARRAY['mark_sheet'],$6,$6) RETURNING *`,
+    [malwa.id,source.campus_id,source.department_id,source.programme_id,source.id,malwa.system_actor_id]);
+    assert.deepEqual(await applicantWait(db,sample,true),{ days:null });
+    assert.equal(await applicantWait(db,sample,false),null);
+    assert.equal(await applicantWait(db,{ ...sample,stage:'documents' },true),null);
+    assert.equal(await applicantWait(db,{ ...sample,information_request:'Send additional details.' },true),null);
+    for (const days of [1,2,3,4,5]) {
+      const decision = await one(db,`INSERT INTO applications (organization_id,campus_id,department_id,programme_id,intake_id,
+        status,stage_entered_at,rejected_at,checklist,created_by,updated_by)
+        VALUES ($1,$2,$3,$4,$5,'rejected',statement_timestamp()-interval '1 day',statement_timestamp()-interval '1 day',
+          ARRAY['mark_sheet'],$6,$6) RETURNING id`,
+      [malwa.id,source.campus_id,source.department_id,source.programme_id,source.id,malwa.system_actor_id]);
+      await db.query(`INSERT INTO admissions_stage_events (organization_id,application_id,stage,entered_at)
+        SELECT organization_id,application_id,'review',entered_at-$2*interval '1 day'
+        FROM admissions_stage_events WHERE application_id=$1 AND stage='closed'`,[decision.id,days]);
+    }
+    assert.deepEqual(await applicantWait(db,sample,true),{ days:3,samples:5,period_days:90 });
+  });
 });
 
 test('history export rejects more than 50,000 matching events and honors record and office filters',async () => {

@@ -389,9 +389,9 @@ export function admissionsUI(ui) {
       app.rejection_reason ? el('p',{},app.rejection_reason) : null,
       app.information_request && ['in_review','submitted'].includes(app.status) ? el('p',{},app.information_request) : null,
       app.closure_reason ? el('p',{},app.closure_reason) : null,
-      app.closure_deadline ? el('p',{},'Deadline passed '+when(app.closure_deadline)) : null,
+      app.closure_deadline ? el('p',{},t('Deadline passed')+' '+when(app.closure_deadline)) : null,
       ['draft','submitted','in_review'].includes(app.status) ? el('p',{ class:'muted' },
-        'Submit by '+app.submission_due_on+' · Documents due '+app.documents_due_on) : null,
+        t('Submit by')+' '+app.submission_due_on+' · '+t('Documents due')+' '+app.documents_due_on) : null,
       app.merge_reason ? el('p',{},app.merge_reason) : null,
       app.merged_into ? action('Open primary application',() => refresh(tab,app.merged_into)) : null,
       app.merged_applications.length ? details('Merged application histories',el('ul',{},app.merged_applications.map(item =>
@@ -402,9 +402,9 @@ export function admissionsUI(ui) {
       const { days,samples,period_days } = workspace.wait_estimate;
       const estimate = days===null ? t('There are too few recent applications to estimate a wait. Your status will update here.')
         : applicantLanguage()==='hi' ? 'लगभग '+days+' दिन। पिछले '+period_days+' दिनों के '+samples+
-          ' आवेदनों का मध्य मान। वास्तविक समय बदल सकता है।'
+          ' आवेदनों के आधार पर इस चरण की कुल अवधि का मध्य मान। वास्तविक समय बदल सकता है।'
           : 'About '+days+' '+(days===1 ? 'day' : 'days')+' from entering this stage. Median for '+samples+
-            ' applications that progressed in the last '+period_days+' days. Your timing may vary.';
+            ' applications that finished this stage in the last '+period_days+' days. Your timing may vary.';
       summary.append(el('h3',{},t('Wait estimate')),empty(estimate));
     }
     if (!own) summary.append(board.followUp(app,workspace,() => refresh(tab,id)));
@@ -414,7 +414,7 @@ export function admissionsUI(ui) {
         [t('Birth date'),dateOnly(app.birth_date)],[t('Mobile'),app.mobile],[t('Result'),app.result],[t('Category'),app.category],
         [t('Address'),app.address && Object.values(app.address).join(', ')],[t('Contact'),contact]
       ]));
-    if (app.status==='draft' && !app.is_open) record.append(empty('This intake is closed for draft changes and submission.'));
+    if (app.status==='draft' && !app.is_open) record.append(empty(t('This intake is closed for draft changes and submission.')));
     if (has('applications.manage') && !app.merged_into && !app.anonymized) {
       const area = stacked();
       summary.append(action('Check duplicate applications',async () => {

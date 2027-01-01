@@ -245,18 +245,18 @@ export function registerSessionRoutes(router, secure, settings) {
     await db.query('DELETE FROM sessions WHERE token_hash=$1', [digest(ctx.session.secret)]);
     await audit(db, ctx, 'auth.signed_out', 'user', ctx.actorId);
     return { http: 204, clearSession: true };
-  }));
+  }, { rateLimited: false }));
 }
 
 export function secured({ pool, settings }) {
-  return (handler, { ai = false, prepare } = {}) => async (req, res) => {
+  return (handler, { ai = false, prepare, rateLimited = true } = {}) => async (req, res) => {
     const session = readSession(req);
     if (!session) throw unauthenticated();
     let knownActor;
     try {
       const allowed = await transaction(pool, session.organizationId, async db => {
         knownActor = await identify(db, session, req.requestId);
-        return chargeUserLimit(db, knownActor, 'api');
+        return !rateLimited || chargeUserLimit(db, knownActor, 'api');
       });
       if (!allowed) throw limited();
       const mutation = !['GET', 'HEAD', 'OPTIONS'].includes(req.method);

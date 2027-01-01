@@ -26,13 +26,15 @@ export function parseFilters(schema,input) {
   return parse(schema,input);
 }
 
-const actions = `CASE
+export const applicationNextAction = `CASE
   WHEN a.status='draft' THEN 'Complete and submit the application'
   WHEN a.status='offered' THEN 'Await the applicant’s reply'
   WHEN a.status='accepted' THEN 'Await the first instalment'
   WHEN a.status='enrolled' THEN 'Enrollment complete'
   WHEN a.stage='closed' THEN 'Review the final status'
   WHEN a.information_request IS NOT NULL THEN 'Await information from the applicant'
+  WHEN EXISTS (SELECT FROM admissions_waitlist w WHERE w.application_id=a.id AND w.closed_at IS NULL)
+    THEN 'Review when a seat becomes available'
   WHEN a.stage='review' THEN 'Registrar decision'
   WHEN EXISTS (SELECT FROM admission_checklist c WHERE c.application_id=a.id
     AND c.status IN ('missing','returned','failed','unavailable','deleted')) THEN 'Follow up on missing or returned documents'
@@ -40,20 +42,20 @@ const actions = `CASE
     AND c.status<>'verified') THEN 'Verify uploaded documents'
   ELSE 'Review eligibility and recommend'
 END`;
-const waiting = `greatest(0,floor(extract(epoch FROM (statement_timestamp()-a.stage_entered_at))/86400))::int`;
+export const applicationWaitingDays = `greatest(0,floor(extract(epoch FROM (statement_timestamp()-a.stage_entered_at))/86400))::int`;
 const from = `FROM applications a JOIN campuses c ON c.id=a.campus_id
   JOIN departments d ON d.id=a.department_id JOIN programmes p ON p.id=a.programme_id
   JOIN intakes i ON i.id=a.intake_id LEFT JOIN users u ON u.id=a.assigned_to`;
 const columns = `a.id,a.organization_id,a.campus_id,a.department_id,a.programme_id,a.intake_id,a.assigned_to,
   a.application_no,a.full_name,a.owner_id,a.status,a.stage,a.updated_at,a.version,a.stage_entered_at,
   (a.anonymized_at IS NOT NULL) AS anonymized,c.name AS campus,d.name AS department,p.name AS programme,
-  i.name AS intake,u.name AS owner,${waiting} AS waiting_days,${actions} AS next_action,
+  i.name AS intake,u.name AS owner,${applicationWaitingDays} AS waiting_days,${applicationNextAction} AS next_action,
   coalesce(a.closure_reason,a.rejection_reason,a.merge_reason) AS final_reason`;
 const restricted = `AND ($2::uuid IS NULL OR a.campus_id=$2)
   AND ($3::uuid IS NULL OR a.programme_id=$3) AND ($4::uuid IS NULL OR a.intake_id=$4)
   AND ($5::text IS NULL OR a.status=$5) AND ($6::text IS NULL OR a.stage=$6)
   AND ($7::text IS NULL OR ($7='unassigned' AND a.assigned_to IS NULL) OR a.assigned_to::text=$7)
-  AND ($8::int IS NULL OR ${waiting}>$8)
+  AND ($8::int IS NULL OR ${applicationWaitingDays}>$8)
   AND ($9::text IS NULL OR position(lower($9) IN lower(a.application_no))>0 OR position(lower($9) IN lower(a.full_name))>0)`;
 
 function queryParams(ctx,scope,filters) {
@@ -97,13 +99,20 @@ export async function eligibleOwners(db,scope) {
 
 export async function applicantWait(db,row,own) {
   if (!own || !['documents','review'].includes(row.stage)) return null;
-  const next = row.stage==='documents' ? 'review' : 'offered';
+  if (row.information_request || await one(db,`SELECT 1 FROM admissions_waitlist
+    WHERE application_id=$1 AND closed_at IS NULL`,[row.id])) return null;
+  if (row.stage==='documents' && await one(db,`SELECT 1 FROM admission_checklist WHERE application_id=$1
+    AND status IN ('missing','returned','failed','unavailable','deleted') LIMIT 1`,[row.id])) return null;
   const weights = await one(db,`SELECT count(*)::int AS samples,
-    ceil(percentile_cont(0.5) WITHIN GROUP (ORDER BY extract(epoch FROM (b.entered_at-a.entered_at))/86400))::int AS days
-    FROM admissions_stage_events a JOIN admissions_stage_events b ON b.application_id=a.application_id
-    JOIN applications r ON r.id=a.application_id
-    WHERE r.intake_id=$1 AND r.merged_into IS NULL AND b.entered_at>a.entered_at
-      AND b.entered_at>=statement_timestamp()-interval '90 days' AND a.stage=$2 AND b.stage=$3`,[row.intake_id,row.stage,next]);
+    ceil(percentile_cont(0.5) WITHIN GROUP (ORDER BY extract(epoch FROM (progress.entered_at-started.entered_at))/86400))::int AS days
+    FROM applications a JOIN admissions_stage_events started ON started.application_id=a.id AND started.stage=$2
+    CROSS JOIN LATERAL (SELECT min(entered_at) AS entered_at FROM admissions_stage_events e
+      WHERE e.application_id=a.id AND e.entered_at>started.entered_at AND (
+        ($2='documents' AND e.stage='review') OR
+        ($2='review' AND (e.stage='offered' OR (e.stage='closed' AND a.status='rejected')))
+      )) AS progress
+    WHERE a.intake_id=$1 AND a.merged_into IS NULL AND progress.entered_at BETWEEN
+      statement_timestamp()-interval '90 days' AND statement_timestamp()`,[row.intake_id,row.stage]);
   return weights.samples >= 5 ? { ...weights,period_days:90 } : { days:null };
 }
 
