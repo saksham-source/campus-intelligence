@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from 'node:util';
 import { reconcileBookingRisks } from './campus-calendar.js';
 import { audit } from './audit.js';
 import { one } from './db.js';
@@ -54,7 +55,7 @@ export function versionDetail(input,row,base) {
     name:t.name,teacher_id:t.teacher_id,before_hours:hours(beforeLoads.get(t.teacher_id)?.total ?? 0),
     after_hours:hours(t.total),limit_hours:hours(t.limit),overload:t.overload
   }));
-  return { ...publicVersion(row),meetings,unplaced:row.unplaced,slots:row.published_view?.slots ?? input.slots,
+  return { ...publicVersion(row),meetings,unplaced:displayMeetings(input,row.unplaced),slots:row.published_view?.slots ?? input.slots,
     comparison:{ base_number:base?.number ?? null,changed:diff.filter(d=>d.after).length,removed:diff.filter(d=>!d.after).length,
       total:meetings.length,diff,teacher_loads } };
 }
@@ -83,6 +84,11 @@ export async function publishVersion(db,ctx,row,input,previous) {
     throw failure({ conflicts:findings,unplaced:row.unplaced.length });
   }
   if (previous && row.base_id!==previous.id) throw new Problem(409,'PUBLICATION_CHANGED','Compare with the latest publication first.');
+  const locked = previous?.meetings.filter(m=>m.locked) ?? [];
+  const lockedAfter = row.meetings.filter(m=>m.locked && locked.some(p=>p.id===m.id));
+  if (compareMeetings(locked,lockedAfter).length) {
+    throw new Problem(422,'LOCKED_MEETING','Published locks must keep their original placements.');
+  }
   const offerings = new Map(input.offerings.map(o=>[o.id,o]));
   const groupBySection = Map.groupBy(input.groups,g=>g.section_id);
   const occupancy = [];
@@ -136,22 +142,39 @@ export async function solveTimetableAdapter({ job,run }) {
   });
   if (!task) return;
   const checkpoint = (placed,total) => run(async db=>{
-    const row = await one(db,`UPDATE timetable_runs SET progress=greatest(progress,$2),total=$3
+    const row = await one(db,`UPDATE timetable_runs SET progress=least($3,greatest(progress,$2)),total=$3
       WHERE id=$1 RETURNING status`,[task.id,placed,total]);
     return row?.status!=='running';
   });
   const comparison = [];
-  const maximum = task.options.compare ? 27000 : 58000;
+  const variants = task.options.variants ?? [];
+  const deadline = performance.now()+55000;
+  const maximum = task.options.compare ? 27500 : 55000/(variants.length+1);
   let result = await solveTimetable(task.input,task.options,{ checkpoint,timeoutMs:maximum });
   const metric = (name,run)=>({ engine:name,hard_conflicts:run.hard.length,unplaced:run.unplaced.length,
     penalty:run.penalty,changed_meetings:run.changed_meetings,runtime_ms:run.runtime_ms,bounded:run.bounded });
   if (task.options.compare) {
     comparison.push(metric(task.options.engine,result));
-    if (!result.stopped) {
+    if (!result.stopped && performance.now()<deadline) {
       const second = task.options.engine==='starter' ? 'preference' : 'starter';
-      result = await solveTimetable(task.input,{ ...task.options,engine:second },{ checkpoint,timeoutMs:maximum });
-      comparison.push(metric(second,result));
+      const other = await solveTimetable(task.input,{ ...task.options,engine:second },
+        { checkpoint,timeoutMs:Math.min(maximum,deadline-performance.now()) });
+      comparison.push(metric(second,other));
+      result.stopped ||= other.stopped;
     }
+  }
+  const rank = run=>[run.hard.length>0 ? 1 : 0,run.unplaced.length,run.changes,run.penalty];
+  for (const [index,variant] of variants.entries()) {
+    if (result.stopped || performance.now()>=deadline) break;
+    if (!result.hard.length && !result.unplaced.length && variant.splitCount>result.changes) continue;
+    const candidate = await solveTimetable(task.input,{ ...task.options,...variant },
+      { checkpoint,timeoutMs:(deadline-performance.now())/(variants.length-index) });
+    const previous = rank(result);
+    const next = rank(candidate);
+    const difference = next.findIndex((value,i)=>value!==previous[i]);
+    if (difference>=0 && next[difference]<previous[difference]) result = candidate;
+    result.stopped ||= candidate.stopped;
+    result.bounded ||= candidate.bounded;
   }
   await run(async db=>{
     await lockAcademics(db,task.organization_id);
@@ -159,19 +182,40 @@ export async function solveTimetableAdapter({ job,run }) {
     if (!['running','stopping'].includes(current?.status)) return;
     const original = await timetableRow(db,task.timetable_id);
     const term = await academicTerm(db,original.term_id);
-    const incomplete = result.unplaced.length>0 || result.hard.length>0;
+    const live = await loadAcademicInput(db,term);
+    const stale = original.version!==task.options.sourceVersion || !isDeepStrictEqual(live,task.input);
+    const findings = stale ? checkTimetable(live,result.meetings,{
+      departmentId:original.department_id,complete:!result.unplaced.length
+    }) : result.hard;
+    const incomplete = result.unplaced.length>0 || findings.length>0;
     const stopped = result.stopped || current.status==='stopping';
-    const stale = original.version!==task.options.sourceVersion || term.input_revision!==task.input.term.input_revision;
     const saved = !task.options.compare && (result.meetings.length || result.unplaced.length)
-      ? await insertDraft(db,original,term,result.meetings,{ unplaced:result.unplaced,baseId:original.base_id ??
-        (original.status==='published' ? original.id : null),jobId:task.id }) : null;
-    if (saved) await storeFindings(db,saved,result.hard);
-    await db.query(`UPDATE timetable_runs SET status=$2,progress=$3,result=$4 WHERE id=$1`,
+      ? await insertDraft(db,original,term,result.meetings,{ unplaced:result.unplaced,
+        baseId:Object.hasOwn(task.options,'publicationBase') ? task.options.publicationBase :
+          (original.status==='published' ? original.id : original.base_id),jobId:task.id }) : null;
+    if (saved) await storeFindings(db,saved,findings);
+    await db.query(`UPDATE timetable_runs SET status=$2,progress=$3,result=$4,total=$5 WHERE id=$1`,
     [task.id,stopped?'stopped':incomplete?'partial':'complete',result.meetings.length,
-      { timetable_id:saved?.id ?? null,hard_conflicts:result.hard.length,unplaced:result.unplaced.length,
+      { timetable_id:saved?.id ?? null,hard_conflicts:findings.length,unplaced:result.unplaced.length,
         penalty:result.penalty,changed_meetings:result.changed_meetings,runtime_ms:result.runtime_ms,bounded:result.bounded,
-        stale_inputs:stale,comparison }]);
+        stale_inputs:stale,comparison,
+        unplaced_items:displayMeetings(task.input,result.unplaced).map(({ id,course,section,group })=>({ id,course,section,group })) },
+    result.meetings.length+result.unplaced.length]);
   });
+}
+
+export async function recheckResource(db,key,id) {
+  const versions = (await db.query(`SELECT v.* FROM timetable_versions v JOIN academic_terms t ON t.id=v.term_id
+    WHERE v.status IN ('published','draft','submitted','approved') AND t.ends_on >= $1
+      AND v.meetings @> $2::jsonb ORDER BY v.term_id,v.department_id,v.number`,
+  [campusToday(),JSON.stringify([{ [key]:id }])])).rows;
+  for (const [termId,rows] of Map.groupBy(versions,row=>row.term_id)) {
+    const input = await loadAcademicInput(db,await academicTerm(db,termId));
+    for (const row of rows) {
+      const findings = checkTimetable(input,row.meetings,{ departmentId:row.department_id });
+      await storeFindings(db,row,findings);
+    }
+  }
 }
 
 export async function consumeAllocation({ job,run }) {

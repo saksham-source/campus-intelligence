@@ -14,6 +14,10 @@ The teaching-term seed uses the 33 Section B students already present in Admissi
 
 The lab capacity practice term configures one laboratory and 34 hours of demand against 30 room hours. The allocation practice term provides independent two-hour course offerings for the workload limit check.
 
+The studio accepts candidate JSON as a file or pasted text. Provide an array of meetings with `id`, `offering_id`, `weekday`, `start_minute`, `end_minute`, `room_id`, `teacher_id`, and optional `locked`. Keep published locks in their original cells. The checker records findings on the imported draft for review.
+
+The scheduler captures its inputs in a single PostgreSQL statement. Workers search the captured data and recheck against current inputs when they change during a run. Room changes and disabling a teacher refresh findings on affected versions. The studio lists affected meetings and shows the resulting workload for substitute options.
+
 ## Observed checks
 
 - Codex browser passed 336 distinct combinations of section, teacher, room, and conflict filters on version 3. Each case compared the rendered meetings with the matching set from the unfiltered view.

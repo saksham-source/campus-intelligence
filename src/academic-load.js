@@ -23,47 +23,56 @@ export async function academicTerm(db,id) {
 
 export async function loadAcademicInput(db,term,{ date = campusToday() } = {}) {
   const effective = date < term.starts_on ? term.starts_on : date > term.ends_on ? term.ends_on : date;
-  const rows = (query,values = []) => db.query(query,values).then(result => result.rows);
-  const [offerings,teachers,roomRows,slots,qualifications,timeRules,assignments,policies,exceptions,published,roster,groups,repairCells] = [
-    await rows(`SELECT o.*,c.name AS course,c.code,c.meeting_minutes,c.weekly_minutes,c.room_kind,c.equipment,
+  // One statement gives every input row the same database snapshot under Read Committed.
+  const queries = {
+    offerings:`SELECT o.*,c.name AS course,c.code,c.meeting_minutes,c.weekly_minutes,c.room_kind,c.equipment,
         s.name AS section,g.name AS group_name
       FROM academic_offerings o JOIN courses c ON c.id=o.course_id JOIN sections s ON s.id=o.section_id
       LEFT JOIN academic_groups g ON g.id=o.group_id
-      JOIN academic_terms t ON t.id=o.term_id WHERE t.id=$1 OR $2::date BETWEEN t.starts_on AND t.ends_on
-      ORDER BY s.name,c.name,g.name,o.id`,[term.id,effective]),
-    await rows(`SELECT w.*,u.name,u.department_id,(w.active AND u.status='active') AS available
-      FROM teacher_workloads w JOIN users u ON u.id=w.teacher_id ORDER BY u.name,u.id`),
-    await rows(`SELECT r.id,r.name,r.campus_id,r.capacity,r.kind,r.equipment FROM rooms r
-      WHERE r.campus_id=$1 AND r.active AND (NOT EXISTS (SELECT FROM academic_term_rooms p WHERE p.term_id=$2)
-        OR EXISTS (SELECT FROM academic_term_rooms p WHERE p.term_id=$2 AND p.room_id=r.id))
-      ORDER BY r.capacity,r.name,r.id`,[term.campus_id,term.id]),
-    await rows('SELECT weekday,start_minute,end_minute FROM academic_slots WHERE term_id=$1 ORDER BY weekday,start_minute',[term.id]),
-    await rows('SELECT teacher_id,course_id,department_id,campus_id FROM teacher_qualifications'),
-    await rows('SELECT id,teacher_id,weekday,start_minute,end_minute,absence_category,preference_weight FROM teacher_time_rules WHERE term_id=$1',[term.id]),
-    await rows(`SELECT a.* FROM academic_assignments a JOIN academic_offerings o ON o.id=a.offering_id
-      JOIN academic_terms t ON t.id=o.term_id WHERE t.id=$1 OR $2::date BETWEEN t.starts_on AND t.ends_on`,[term.id,effective]),
-    await rows(`SELECT DISTINCT ON (campus_id,teacher_id) campus_id,teacher_id,limit_minutes,lab_hour_percent
-      FROM workload_policy_changes WHERE effective_on <= $1 AND approved_at IS NOT NULL
-      ORDER BY campus_id,teacher_id,effective_on DESC`,[effective]),
-    await rows(`SELECT id,offering_id,teacher_id,approved_minutes FROM workload_exceptions WHERE status='approved'
-      AND $1::date BETWEEN starts_on AND ends_on`,[date < term.starts_on ? term.starts_on : date]),
-    await rows(`SELECT id,term_id,department_id,meetings FROM timetable_versions v WHERE status='published'
-      AND EXISTS (SELECT FROM academic_terms t WHERE t.id=v.term_id AND (t.id=$1 OR $2::date BETWEEN t.starts_on AND t.ends_on))`,[term.id,effective]),
-    await rows(`SELECT r.section_id,r.student_id,m.group_id FROM academic_roster r
-      JOIN sections s ON s.id=r.section_id AND s.campus_id=$2
+      JOIN academic_terms t ON t.id=o.term_id WHERE t.starts_on<=$6 AND t.ends_on>=$5
+      ORDER BY s.name,c.name,g.name,o.id`,
+    teachers:`SELECT w.*,u.name,u.department_id,(w.active AND u.status='active') AS available
+      FROM teacher_workloads w JOIN users u ON u.id=w.teacher_id ORDER BY u.name,u.id`,
+    rooms:`SELECT r.id,r.name,r.campus_id,r.capacity,r.kind,r.equipment FROM rooms r
+      WHERE r.campus_id=$3 AND r.active AND (NOT EXISTS (SELECT FROM academic_term_rooms p WHERE p.term_id=$1)
+        OR EXISTS (SELECT FROM academic_term_rooms p WHERE p.term_id=$1 AND p.room_id=r.id))
+      ORDER BY r.capacity,r.name,r.id`,
+    slots:`SELECT weekday,start_minute,end_minute FROM academic_slots WHERE term_id=$1 ORDER BY weekday,start_minute`,
+    qualifications:`SELECT teacher_id,course_id,department_id,campus_id FROM teacher_qualifications ORDER BY teacher_id,course_id`,
+    "timeRules":`SELECT id,teacher_id,weekday,start_minute,end_minute,absence_category,preference_weight
+      FROM teacher_time_rules WHERE term_id=$1 ORDER BY id`,
+    assignments:`SELECT a.* FROM academic_assignments a JOIN academic_offerings o ON o.id=a.offering_id
+      JOIN academic_terms t ON t.id=o.term_id WHERE t.id=$1 OR $2::date BETWEEN t.starts_on AND t.ends_on ORDER BY a.id`,
+    policies:`SELECT DISTINCT ON (campus_id,teacher_id) campus_id,teacher_id,limit_minutes,lab_hour_percent
+      FROM workload_policy_changes WHERE effective_on <= $2 AND approved_at IS NOT NULL
+      ORDER BY campus_id,teacher_id,effective_on DESC`,
+    exceptions:`SELECT id,offering_id,teacher_id,approved_minutes FROM workload_exceptions WHERE status='approved'
+      AND $4::date BETWEEN starts_on AND ends_on ORDER BY id`,
+    published:`SELECT v.id,v.term_id,v.department_id,v.meetings,t.starts_on,t.ends_on
+      FROM timetable_versions v JOIN academic_terms t ON t.id=v.term_id WHERE v.status='published'
+        AND t.starts_on<=$6 AND t.ends_on>=$5
+      ORDER BY v.id`,
+    roster:`SELECT DISTINCT r.section_id,r.student_id,m.group_id FROM academic_roster r
+      JOIN sections s ON s.id=r.section_id AND s.campus_id=$3
       LEFT JOIN academic_group_members m ON m.term_id=$1 AND m.section_id=r.section_id AND m.student_id=r.student_id
       LEFT JOIN student_campus_records cr ON cr.student_id=r.student_id AND cr.campus_id=s.campus_id AND cr.department_id=s.department_id
-      WHERE cr.id IS NULL OR (cr.left_on IS NULL AND cr.anonymized_at IS NULL) ORDER BY r.section_id,r.student_id`,[term.id,term.campus_id]),
-    await rows('SELECT id,section_id,name FROM academic_groups WHERE term_id=$1 ORDER BY section_id,name',[term.id]),
-    await rows(`SELECT c.* FROM timetable_repair_cells c JOIN academic_offerings o ON o.id=c.offering_id WHERE o.term_id=$1`,[term.id])
-  ];
+      WHERE cr.id IS NULL OR (cr.left_on IS NULL AND cr.anonymized_at IS NULL) ORDER BY r.section_id,r.student_id`,
+    groups:`SELECT id,section_id,name FROM academic_groups WHERE term_id=$1 ORDER BY section_id,name,id`,
+    "repairCells":`SELECT c.* FROM timetable_repair_cells c JOIN academic_offerings o ON o.id=c.offering_id
+      WHERE o.term_id=$1 ORDER BY c.offering_id`
+  };
+  const columns = Object.entries(queries).map(([key,query])=>
+    `(SELECT coalesce(jsonb_agg(to_jsonb(q)), '[]'::jsonb) FROM (${query}) q) AS "${key}"`);
+  const snapshot = await one(db,`SELECT ${columns.join(',')},input_revision FROM academic_terms WHERE id=$1`,
+    [term.id,effective,term.campus_id,date < term.starts_on ? term.starts_on : date,term.starts_on,term.ends_on]);
   const counts = new Map();
-  for (const member of roster) {
+  for (const member of snapshot.roster) {
     counts.set(member.section_id,(counts.get(member.section_id) ?? 0) + 1);
     if (member.group_id) counts.set(member.group_id,(counts.get(member.group_id) ?? 0) + 1);
   }
-  return { term,date:effective,offerings:offerings.map(o => ({ ...o, size:counts.get(o.group_id ?? o.section_id) ?? 0 })),
-    teachers,rooms:roomRows,slots,qualifications,timeRules,assignments,policies,exceptions,published,groups,roster,repairCells };
+  const { input_revision, ...data } = snapshot;
+  return { ...data,term:{ ...term,input_revision },date:effective,
+    offerings:data.offerings.map(o=>({ ...o,size:counts.get(o.group_id ?? o.section_id) ?? 0 })) };
 }
 
 export const qualifies = (input,teacherId,offering) => input.qualifications.some(q =>
@@ -82,7 +91,8 @@ export function workloadTotals(input,{ meetings = [], departmentId, assignments 
   }));
   const work = new Map();
   const scheduledByOffering = new Map();
-  const otherPublished = input.published.filter(v => !departmentId || v.term_id !== input.term.id || v.department_id !== departmentId);
+  const otherPublished = input.published.filter(v=>(!input.date || !v.starts_on || v.starts_on<=input.date && input.date<=v.ends_on) &&
+    (!departmentId || v.term_id!==input.term.id || v.department_id!==departmentId));
   for (const m of [...otherPublished.flatMap(v => v.meetings), ...meetings]) {
     const offering = offerings.get(m.offering_id);
     if (!offering) continue;
@@ -165,7 +175,8 @@ export async function actualLoad(db,input,teacherId) {
       const correction = corrections.find(c => c.timetable_id === schedule.id && c.meeting_id === meeting.id &&
         weekday(c.occurs_on) === meeting.weekday);
       const date = addDays(monday,meeting.weekday-1);
-      if (date > campusToday() || date < input.term.starts_on || date > input.term.ends_on) continue;
+      if (date > campusToday() || date < input.term.starts_on || date > input.term.ends_on ||
+        schedule.starts_on && (date<schedule.starts_on || date>schedule.ends_on)) continue;
       if ((correction ? correction.replacement_teacher_id : meeting.teacher_id) === teacherId) {
         minutes += creditedMinutes(input,offering,meeting.end_minute-meeting.start_minute);
       }

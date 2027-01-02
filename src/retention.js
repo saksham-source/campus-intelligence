@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { lockAcademics } from './academic-load.js';
 import { audit } from './audit.js';
 import { one } from './db.js';
 import { checkVersion, missing, page, paginate, parse, Problem, reason, uuid, wantedVersion } from './errors.js';
@@ -85,6 +86,7 @@ async function removeApplicationData(db,ctx,record,request) {
 }
 
 async function anonymizeCampusStudent(db,ctx,row) {
+  await lockAcademics(db,ctx.organizationId);
   await db.query(`UPDATE student_campus_records SET private_notes=NULL,anonymized_at=clock_timestamp(),
     version=version+1,updated_by=$2,updated_at=clock_timestamp() WHERE id=$1`,[row.id,ctx.actorId]);
   await db.query(`UPDATE students s SET identity_profile=NULL,user_id=NULL,

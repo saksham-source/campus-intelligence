@@ -1,10 +1,12 @@
 import { z } from 'zod';
+import { lockAcademics } from './academic-load.js';
 import { audit } from './audit.js';
 import { feeTerms } from './admission-fees.js';
 import { checklist, mark } from './admissions-fields.js';
 import { one } from './db.js';
 import { checkVersion, forbidden, label, missing, parse, Problem, reason, uuid, wantedVersion } from './errors.js';
 import { requirePermission, requirePermissionScopes, requireResourcePermission, scopeSQL } from './permissions.js';
+import { recheckResource } from './timetable-records.js';
 
 export const intakeColumns = `i.*,i.starts_on::text AS starts_on,coalesce(i.documents_due_on,i.closes_on)::text AS documents_due_on,
   (clock_timestamp() AT TIME ZONE o.timezone)::date::text AS today,
@@ -109,6 +111,7 @@ export function campusMasterRoutes(router, secure) {
     const kind = parse(z.enum(Object.keys(masters)), req.params.kind);
     const { schema, parent } = masters[kind];
     const data = parse(schema, req.body);
+    if (kind==='rooms') await lockAcademics(db,ctx.organizationId);
     if (parent) {
       const [table, field] = parent;
       const row = await one(db, `SELECT * FROM ${table} WHERE id=$1`, [data[field]]);
@@ -123,6 +126,25 @@ export function campusMasterRoutes(router, secure) {
     [ctx.organizationId,ctx.actorId,...Object.values(data)]).catch(duplicate);
     await audit(db, ctx, 'master.created', kind, row.id);
     return { http: 201, body: row };
+  }));
+
+  router.patch('/masters/rooms/:id', secure(async (db,ctx,req)=>{
+    const id = parse(uuid,req.params.id);
+    requirePermission(ctx,'masters.manage',{ type:'room',id });
+    const version = wantedVersion(req);
+    const schema = masters.rooms.schema.omit({ campus_id:true }).partial().refine(data=>Object.keys(data).length>0);
+    const data = parse(schema,req.body);
+    await lockAcademics(db,ctx.organizationId);
+    const room = await one(db,'SELECT * FROM rooms WHERE id=$1 FOR UPDATE',[id]);
+    if (!room) throw missing('room',id);
+    checkVersion(version,room);
+    const columns = Object.keys(data).map((key,i)=>key+'=$'+(i+3));
+    const row = await one(db,`UPDATE rooms SET ${columns.join(',')},version=version+1,
+      updated_at=clock_timestamp(),updated_by=$2 WHERE id=$1 RETURNING *`,
+    [id,ctx.actorId,...Object.values(data)]).catch(duplicate);
+    await recheckResource(db,'room_id',id);
+    await audit(db,ctx,'master.updated','room',id,{ changes:{ fields:Object.keys(data) } });
+    return row;
   }));
 
   router.get('/intakes', secure(async (db, ctx, req) => {

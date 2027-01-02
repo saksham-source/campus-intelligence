@@ -2232,3 +2232,35 @@ test('an incoming student with room to fit receives one notice for the existing 
     FROM timetable_versions v WHERE v.id=$1`,[fixture.before.id,fixture.student.id]));
   assert.deepEqual(evidence,{ versions:fixture.before.versions,notices:1,events:1 });
 });
+
+test('timetable resource changes record findings against an immutable live schedule',async()=>{
+  const admin = await staff('admin');
+  const coordinator = await staff('timetable');
+  const fixture = await inTenant(malwa,async db=>{
+    const version = await one(db,`SELECT v.* FROM timetable_versions v JOIN academic_terms t ON t.id=v.term_id
+      WHERE v.status='published' AND t.name='DCA teaching term'`);
+    const room = await one(db,"SELECT id,capacity,version FROM rooms WHERE id=$1",
+      [version.meetings.find(m=>m.id==='database-a').room_id]);
+    const teacher = await one(db,"SELECT id,version FROM users WHERE email='neha@malwa.example'");
+    return { version,room,teacher };
+  });
+  const { version,room,teacher } = fixture;
+  const path = '/timetables/'+version.id;
+  const data = { term_id:version.term_id,department_id:version.department_id };
+  expect(await api(coordinator,'/timetables',{ method:'POST',body:{ ...data,candidate:[] } }),400,'INVALID_REQUEST');
+  expect(await api(coordinator,'/masters/rooms/'+room.id,{ method:'PATCH',version:room.version,body:{ capacity:1 } }),403);
+  const shrunk = expect(await api(admin,'/masters/rooms/'+room.id,{ method:'PATCH',version:room.version,body:{ capacity:1 } }),200);
+  expect(await api(admin,'/masters/rooms/'+room.id,{ method:'PATCH',version:room.version,body:{ capacity:2 } }),409);
+  const activeFindings = ()=>inTenant(malwa,db=>db.query(`SELECT finding FROM timetable_findings
+    WHERE timetable_id=$1 AND resolved_at IS NULL`,[version.id]).then(result=>result.rows.map(r=>r.finding)));
+  assert.ok((await activeFindings()).some(f=>f.code==='ROOM_CAPACITY' && f.meeting_ids.includes('database-a')));
+  expect(await api(admin,'/masters/rooms/'+room.id,{ method:'PATCH',version:shrunk.version,body:{ capacity:room.capacity } }),200);
+  assert.ok(!(await activeFindings()).some(f=>f.code==='ROOM_CAPACITY'));
+  expect(await api(admin,'/admin/users/'+teacher.id,{ method:'PATCH',version:teacher.version,body:{ status:'disabled' } }),200);
+  const live = expect(await api(coordinator,path),200);
+  assert.equal(live.version,version.version);
+  assert.equal(live.status,'published');
+  assert.ok((await activeFindings()).some(f=>f.code==='TEACHER_INACTIVE' && f.meeting_ids.includes('database-a')));
+  const substitutes = expect(await api(coordinator,path+'/meetings/database-a/options?kind=substitute'),200).items;
+  assert.ok(substitutes.every(s=>s.teacher_id!==teacher.id && s.total_hours<=s.limit_hours));
+});

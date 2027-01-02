@@ -27,13 +27,15 @@ export function academicsUI({ element:el,api,notice,has,field,select,action,subm
   }
   function showError(error,area) {
     const fields = error.fields ?? {};
-    area.replaceChildren(el('p',{},fields.total_hours!==undefined
+    area.replaceChildren(...[el('p',{},fields.total_hours!==undefined
       ? `${error.message} ${fields.total_hours} hours requested · ${fields.limit_hours} hours approved.` : error.message),
     ...(fields.conflicts ?? []).map(f=>el('p',{},f.message)),
     ...(fields.blockers ?? []).map(f=>el('p',{},
       [f.course ?? f.room_kind ?? f.code, f.required_hours===undefined ? '' : `${f.required_hours} h required, ${f.available_hours} h available`,
+        f.students===undefined ? '' : `${f.students} students · largest room seats ${f.largest_room}`,
+        f.blocking_meetings?.length ? `${f.blocking_meetings.length} blocking meetings` : '',
         (f.options ?? []).join(' · ')].filter(Boolean).join(' — '))),
-    fields.cells ? text('Reload the version to review the current cells before trying again.') : null);
+    fields.cells && text('Reload the version to review the current cells before trying again.')].filter(Boolean));
   }
   async function workspace(path,render,prefer) {
     const { items } = await api(path);
@@ -253,13 +255,22 @@ export function academicsUI({ element:el,api,notice,has,field,select,action,subm
           if (pick) card.addEventListener('click',()=>pick(m,card));
           return card;
         })))));
-      timetable.replaceChildren(el('div',{ class:'phase-table-scroll',tabindex:0,role:'region','aria-label':'Weekly timetable' },
+      timetable.replaceChildren(...[el('div',{ class:'phase-table-scroll',tabindex:0,role:'region','aria-label':'Weekly timetable' },
         el('table',{ class:'phase-table phase-week' },el('thead',{},el('tr',{},el('th',{ scope:'col' },'Start'),
           dayList.map(day=>el('th',{ scope:'col' },weekdays[day-1])))),el('tbody',{},body))),
-      !matches.length && empty('No meetings match the current filters.'));
+      !matches.length && empty('No meetings match the current filters.')].filter(Boolean));
     }
     draw();
     return el('div',{ class:'stack phase-print-schedule' },filters,timetable,area);
+  }
+  const cellLabel = m=>m ? [weekdays[m.weekday-1],duration(m),m.room,m.teacher,m.locked && 'Locked'].filter(Boolean).join(' · ') : '';
+  function meetingChanges(label,diff,unplaced=[]) {
+    const pending = new Set(unplaced.map(m=>m.id));
+    return diff.length>0 && el('details',{},el('summary',{},label),
+      table(['Course','Before','After'],diff.map(({ before,after,id })=>[
+        (after ?? before).course,cellLabel(before) || 'New placement',
+        cellLabel(after) || (pending.has(id) ? 'Unplaced' : 'Removed')
+      ])));
   }
   function comparison(data) {
     const detail=data.comparison;
@@ -268,10 +279,8 @@ export function academicsUI({ element:el,api,notice,has,field,select,action,subm
         exercise('Removed meetings',detail.removed),exercise('Hard findings',data.findings.length)),
       detail.teacher_loads.length && table(['Teacher','Before','After','Approved limit'],detail.teacher_loads.map(t=>
         [t.name,t.before_hours+' h',t.after_hours+' h',t.limit_hours+' h']),{ 'aria-label':'Teacher workload comparison' }),
-      detail.diff.length && el('details',{},el('summary',{},'View meeting changes'),
-        table(['Course','Before','After'],detail.diff.map(d=>[(d.after ?? d.before).course,
-          d.before ? weekdays[d.before.weekday-1]+' '+duration(d.before)+' · '+d.before.room+' · '+d.before.teacher : 'New placement',
-          d.after ? weekdays[d.after.weekday-1]+' '+duration(d.after)+' · '+d.after.room+' · '+d.after.teacher : 'Removed']))));
+      meetingChanges('View meeting changes',detail.diff,data.unplaced),
+      data.repair_diff && meetingChanges('View changes from repair source',data.repair_diff,data.unplaced));
   }
   function exports(data,path) {
     const names=new Map(data.meetings.map(m=>[m.section_id,m.section]));
@@ -284,9 +293,12 @@ export function academicsUI({ element:el,api,notice,has,field,select,action,subm
     let active=null;
     const box=el('div',{ class:'stack' });
     const banner=el('div',{ class:'phase-feedback','aria-live':'polite' });
-    let pending=null;
+    let request=0;
+    const pending=new Map();
     const load=async(id=active)=>{
+      const selectedRequest=++request;
       const { items }=await api('/timetables?'+query);
+      if (selectedRequest!==request) return;
       active=items.some(r=>r.id===id)?id:items[0]?.id;
       const current=items.find(r=>r.status==='published');
       const create=async()=>{
@@ -294,42 +306,92 @@ export function academicsUI({ element:el,api,notice,has,field,select,action,subm
         await load(saved.id);
       };
       const draft=role.edit() && action('New draft',create);
-      if (!active) { box.replaceChildren(panel('Set up a timetable',empty('Create a draft, then place the term’s course offerings.'),draft)); return; }
+      const importNotice=el('div',{ class:'phase-feedback','aria-live':'polite' });
+      const upload=el('form',{ class:'stack' },
+        grid(field('Candidate JSON file','candidate',{ type:'file',accept:'.json,application/json' }),
+          el('label',{},'Or paste JSON',el('textarea',{ name:'candidate_text',rows:3,maxlength:384*1024 }))),
+        submitButton('Import draft'));
+      submitForm(upload,async()=>{
+        const [file]=upload.elements.candidate.files;
+        const pasted=upload.elements.candidate_text.value.trim();
+        try {
+          if (file && pasted) throw new Error('Choose a file or paste JSON.');
+          if (!(file?.size ?? pasted.length)) throw new Error('Provide JSON containing at least one meeting.');
+          if ((file?.size ?? new TextEncoder().encode(pasted).length)>384*1024) {
+            throw new Error('Provide JSON smaller than 384 KB.');
+          }
+          let candidate;
+          try { candidate=JSON.parse(file ? await file.text() : pasted); } catch { throw new Error('Enter valid JSON.'); }
+          if (!Array.isArray(candidate) || !candidate.length) throw new Error('The JSON must contain an array of meetings.');
+          const saved=await post(api,'/timetables',{ term_id:item.term_id,department_id:item.department_id,candidate });
+          await load(saved.id);
+          notice('Candidate imported. Review the scheduling findings.');
+        } catch (error) { showError(error,importNotice); }
+      });
+      const importDraft=role.edit() && el('details',{ class:'phase-no-print' },
+        el('summary',{},'Import candidate'),upload,importNotice);
+      if (!active) {
+        box.replaceChildren(panel('Set up a timetable',empty('Create a draft, then place the term’s course offerings.'),draft,importDraft));
+        return;
+      }
       const data=await api('/timetables/'+active);
+      if (selectedRequest!==request) return;
       const switcher=select('Version','timetable_version',items.map(r=>[r.id,'Version '+r.number+' · '+r.status]),active);
       switcher.querySelector('select').addEventListener('change',e=>void load(e.target.value).catch(error=>showError(error,banner)));
       const roster=el('div',{ class:'phase-line' },current ?
         action('Open published v'+current.number,()=>load(current.id)) : text('No published schedule'));
-      const details=el('div',{ class:'phase-meeting-detail' });
+      const details=el('div',{ class:'phase-meeting-detail',tabindex:-1 });
       const summary=comparison(data);
       summary.hidden=true;
       const report=el('div',{ class:'phase-feedback','aria-live':'polite' });
+      const reportEditError=error=>{
+        showError(error,report);
+        if (!error.fields?.cells) return;
+        const old=new Map(data.meetings.map(m=>[m.id,m]));
+        const rooms=new Map(data.meetings.map(m=>[m.room_id,m.room]));
+        const teachers=new Map(data.meetings.map(m=>[m.teacher_id,m.teacher]));
+        const fields=['weekday','start_minute','end_minute','room_id','teacher_id','locked'];
+        const changed=error.fields.cells.flatMap(m=>{
+          const before=old.get(m.id);
+          old.delete(m.id);
+          if (before && fields.every(key=>before[key]===m[key])) return [];
+          return [{ id:m.id,before,after:{ ...m,course:before?.course ?? m.id,
+            room:rooms.get(m.room_id),teacher:teachers.get(m.teacher_id) } }];
+        });
+        for (const before of old.values()) changed.push({ id:before.id,before });
+        report.append(meetingChanges('View changes in revision '+error.fields.version,changed),
+          action('Reload timetable',()=>load(data.id)));
+      };
       const jobStatus=el('div',{ class:'phase-job','aria-live':'polite' });
       const refreshRun=async run=>{
-        pending=run;
+        pending.set(data.id,run);
         let attached=false;
         for (;;) {
           if (attached && !jobStatus.isConnected) return;
           const info=await api('/timetables/runs/'+run);
           const result=info.result;
-          jobStatus.replaceChildren(el('div',{ class:'phase-line' },state(info.status),el('strong',{},info.progress+' / '+info.total+' placed'),
-            ['queued','running','stopping'].includes(info.status) && action('Stop',async()=>{
-              if (info.status!=='stopping') await post(api,'/timetables/runs/'+run+'/stop',{});
+          jobStatus.replaceChildren(...[el('div',{ class:'phase-line' },state(info.status),el('strong',{},info.progress+' / '+info.total+' placed'),
+            role.edit() && ['queued','running'].includes(info.status) && action('Stop',async()=>{
+              await post(api,'/timetables/runs/'+run+'/stop',{});
+              jobStatus.querySelector('button')?.remove();
             })),
+          info.total>0 && el('progress',{ value:info.progress,max:info.total,'aria-label':'Meetings placed' }),
           result && text(`${result.hard_conflicts} conflicts · ${result.unplaced} unplaced · penalty ${result.penalty} · ${result.changed_meetings} changed · ${result.runtime_ms} ms`),
-          result?.comparison?.length && table(['Solver','Hard conflicts','Unplaced','Penalty','Changed','Runtime'],
+          result?.unplaced_items?.length>0 && el('details',{},el('summary',{},'View unplaced meetings'),
+            el('ul',{},result.unplaced_items.map(m=>el('li',{},[m.course,groupLabel(m)].filter(Boolean).join(' · '))))),
+          result?.comparison?.length>0 && table(['Solver','Hard conflicts','Unplaced','Penalty','Changed','Runtime'],
             result.comparison.map(r=>[r.engine==='starter'?'Starter search':'Preference solver',String(r.hard_conflicts),String(r.unplaced),
               String(r.penalty),String(r.changed_meetings),r.runtime_ms+' ms'])),
           result?.timetable_id && action('Open solver result',()=>load(result.timetable_id)),
-          result?.stale_inputs && text('Inputs changed during this run. Recheck the resulting draft.'));
+          result?.stale_inputs && text('Inputs changed during this run. Recheck the resulting draft.')].filter(Boolean));
           attached=jobStatus.isConnected;
-          if (!['queued','running','stopping'].includes(info.status)) { pending=null; return; }
+          if (!['queued','running','stopping'].includes(info.status)) { pending.delete(data.id); return; }
           await new Promise(resolve=>setTimeout(resolve,1400));
         }
       };
       const queue=async(path,payload)=>{
         try { const job=await post(api,path,payload,data.version); void refreshRun(job.id).catch(error=>showError(error,report)); }
-        catch(error) { showError(error,report); }
+        catch(error) { reportEditError(error); }
       };
       const selectedForms=el('div',{ class:'stack' });
       if (data.findings.length) {
@@ -337,13 +399,16 @@ export function academicsUI({ element:el,api,notice,has,field,select,action,subm
           el('input',{ type:'checkbox',name:'conflict',value:f.id,checked:'' }),el('span',{},el('strong',{},f.code.replaceAll('_',' ')),el('br'),f.message)));
         const repairForm=el('form',{ class:'stack' },checkboxes);
         if (has('timetable.repair') && ['draft','published'].includes(data.status)) {
-          repairForm.append(grid(field('Maximum changes','max_changes',{ type:'number',min:1,max:300,value:2,required:'' }),
+          repairForm.append(...[grid(field('Maximum changes','max_changes',{ type:'number',min:1,max:300,value:2,required:'' }),
             el('label',{ class:'phase-checkbox' },el('input',{ type:'checkbox',name:'allow_split_groups',checked:'' }),'Allow split groups')),
           data.repair_suggestions?.length && el('label',{ class:'phase-checkbox' },el('input',{ type:'checkbox',name:'use_suggested_cells',checked:'' }),
             'Use suggested group placements'),
           data.repair_suggestions?.length && el('ul',{},data.repair_suggestions.map(m=>el('li',{},
             groupLabel(m)+' · '+weekdays[m.weekday-1]+' '+duration(m)+' · '+m.room+' · '+m.teacher))),
-          submitButton('Repair selected'));
+          submitButton('Repair selected')].filter(Boolean));
+          const split=repairForm.elements.allow_split_groups;
+          const suggestions=repairForm.elements.use_suggested_cells;
+          if (suggestions) split.addEventListener('change',()=>{ suggestions.disabled=!split.checked; });
           submitForm(repairForm,async()=>{
             const form=new FormData(repairForm); const ids=form.getAll('conflict');
             if (!ids.length) { report.replaceChildren(text('Select a finding to repair.')); return; }
@@ -367,7 +432,7 @@ export function academicsUI({ element:el,api,notice,has,field,select,action,subm
           await load(saved.id);
           notice(name==='publish' ? `Published version ${saved.number}. ${saved.affected_students} students and ${saved.affected_teachers} teachers affected.` :
             `Version ${saved.number} ${saved.status}. ${saved.comparison.changed} of ${saved.comparison.total} meetings changed.`);
-        } catch(error) { showError(error,report); }
+        } catch(error) { reportEditError(error); }
       };
       const toolbar=el('div',{ class:'phase-toolbar' },switcher,roster,draft,
         action('Check timetable',async()=>{
@@ -378,7 +443,7 @@ export function academicsUI({ element:el,api,notice,has,field,select,action,subm
         data.can_edit && has('timetable.submit') && action('Submit',()=>transition('submit'),'primary'),
         data.status==='submitted' && role.approve() && action('Approve',()=>transition('approve'),'primary'),
         data.status==='approved' && has('timetable.publish') && action('Publish',()=>transition('publish'),'primary'));
-      if (data.status==='submitted' || data.status==='approved') summary.hidden=false;
+      if (data.status==='submitted' || data.status==='approved' || data.repair_diff) summary.hidden=false;
       const showMeeting=async(m,trigger)=>{
         const pick=el('h3',{ tabindex:-1 },m.course+' · '+groupLabel(m));
         details.replaceChildren(pick,text(weekdays[m.weekday-1]+' '+duration(m)+' · '+m.teacher+' · '+m.room),
@@ -388,7 +453,10 @@ export function academicsUI({ element:el,api,notice,has,field,select,action,subm
           if (data.status!=='published' || !role.edit()) return;
           const options=await api('/timetables/'+data.id+'/meetings/'+m.id+'/options?kind=substitute');
           if (!pick.isConnected) return;
-          const candidates=[['cancel','Cancel this occurrence'],...options.items.map(row=>[row.teacher_id,row.teacher])];
+          const candidates=[['cancel','Cancel this occurrence'],...options.items.map(row=>[
+            row.teacher_id,`${row.teacher} · ${row.total_hours} / ${row.limit_hours} h after substitution`
+          ])];
+          if (!options.items.length) details.append(text('No qualified substitute is available in this cell within the approved workload.'));
           const occurrence=el('form',{ class:'stack' },
             grid(field('Occurrence date','occurs_on',{ type:'date',required:'' }),
               select('Substitute or cancellation','replacement_teacher_id',candidates,'cancel')),
@@ -406,7 +474,7 @@ export function academicsUI({ element:el,api,notice,has,field,select,action,subm
         }
         details.append(action(m.locked?'Unlock meeting':'Lock meeting',async()=>{
           try { await api('/timetables/'+data.id+'/meetings/'+m.id,{ method:'PATCH',data:{ locked:!m.locked },version:data.version }); await load(data.id); }
-          catch(error) { showError(error,report); }
+          catch(error) { reportEditError(error); }
         }));
         if (m.locked) return;
         const options=await api('/timetables/'+data.id+'/meetings/'+m.id+'/options');
@@ -418,13 +486,22 @@ export function academicsUI({ element:el,api,notice,has,field,select,action,subm
           const selected=options.items[Number(control.querySelector('select').value)];
           const move=Object.fromEntries(['weekday','start_minute','end_minute','teacher_id','room_id'].map(k=>[k,selected[k]]));
           try { await api('/timetables/'+data.id+'/meetings/'+m.id,{ method:'PATCH',data:move,version:data.version }); await load(data.id); notice('Meeting moved.'); }
-          catch(error) { showError(error,report); }
+          catch(error) { reportEditError(error); }
         })));
       };
-      box.replaceChildren(toolbar,data.can_edit && generate,report,jobStatus,selectedForms,summary,
+      const departures=new Set(data.findings.filter(f=>f.code==='TEACHER_INACTIVE').flatMap(f=>f.meeting_ids));
+      const affected=data.meetings.filter(m=>departures.has(m.id));
+      const coverage=affected.length>0 && panel('Meetings needing a substitute',
+        el('ul',{ class:'phase-departures' },affected.map(m=>el('li',{},
+          action(m.course+' · '+groupLabel(m),async()=>showMeeting(m,details)),
+          text(cellLabel(m))))));
+      const unplaced=data.unplaced.length>0 && panel('Unplaced meetings',
+        el('ul',{},data.unplaced.map(m=>el('li',{},[m.course,groupLabel(m)].filter(Boolean).join(' · ')))));
+      box.replaceChildren(...[toolbar,importDraft,data.can_edit && generate,report,jobStatus,coverage,unplaced,selectedForms,summary,
         panel('Weekly timetable',timetableGrid(data,details,(m,trigger)=>void showMeeting(m,trigger).catch(error=>showError(error,report))),
-          exports(data,'/timetables/'+data.id+'/export?')));
-      if (pending) void refreshRun(pending).catch(error=>showError(error,report));
+          exports(data,'/timetables/'+data.id+'/export?'))].filter(Boolean));
+      const run=pending.get(data.id) ?? data.active_run_id;
+      if (run) void refreshRun(run).catch(error=>showError(error,report));
     };
     await load();
     return el('div',{ class:'stack' },banner,box);

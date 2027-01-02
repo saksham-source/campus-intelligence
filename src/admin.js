@@ -1,4 +1,6 @@
 import { z } from 'zod';
+import { lockAcademics } from './academic-load.js';
+import { recheckResource } from './timetable-records.js';
 import { csvDownload } from './admissions-workspace.js';
 import { audit, auditHistoryColumns } from './audit.js';
 import { one } from './db.js';
@@ -112,6 +114,7 @@ export function adminRoutes(router, secure, settings) {
     const id = parse(uuid, req.params.id);
     if (id === ctx.actorId) throw forbidden('user', id, 'SELF_USER_ADMIN');
     const body = parse(updateSchema, req.body);
+    if (body.status==='disabled') await lockAcademics(db,ctx.organizationId);
     const user = await getManagedUser(db, ctx, id);
     checkVersion(wantedVersion(req), user);
     await validScopes(db, body.grants ?? [], body.department_id);
@@ -124,6 +127,7 @@ export function adminRoutes(router, secure, settings) {
       body.status ?? user.status, ctx.actorId]);
     if (updated.status === 'disabled') {
       await db.query('DELETE FROM invitations WHERE user_id=$1', [id]);
+      if (user.status==='active') await recheckResource(db,'teacher_id',id);
       // Keep expired/revoked session hashes briefly so subsequent use can be attributed in audit.
     }
     const grants = await readGrantHistory(db, id);

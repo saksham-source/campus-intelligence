@@ -1,6 +1,7 @@
 import express from 'express';
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
+import { lockAcademics } from './academic-load.js';
 import { audit } from './audit.js';
 import { getActiveGrants } from './auth.js';
 import { statementMoney } from './bank-statement.js';
@@ -151,6 +152,7 @@ async function validateTarget(db,intake,rows) {
 
 export function legacyImportAdapter(settings) {
   return ({ job,run }) => run(async db => {
+    await lockAcademics(db,job.organization_id);
     const intake = await one(db,`SELECT l.*,i.programme_id FROM legacy_imports l JOIN intakes i ON i.id=l.intake_id
       WHERE l.id=$1 FOR UPDATE OF l`,[job.object_id]);
     if (!intake || intake.job_id!==job.id) throw new AdapterFailure('MANUAL_REVIEW');

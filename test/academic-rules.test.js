@@ -3,7 +3,7 @@ import test from 'node:test';
 import { creditedMinutes,validateAssignment,workloadTotals } from '../src/academic-load.js';
 import { deadlines,defaultCampusSettings,requestPriority } from '../src/campus-calendar.js';
 import { checkTimetable,resourcesClash } from '../src/timetable-checker.js';
-import { preflight,solveTimetable } from '../src/timetable-solver.js';
+import { preflight,solveTimetable,timetablePenalty } from '../src/timetable-solver.js';
 
 function fixture() {
   const term = { id:'term',campus_id:'campus' };
@@ -44,12 +44,48 @@ test('both timetable engines preserve locks and return independently checked res
 test('preflight explains 34 laboratory hours against a 30-hour room pool',()=>{
   const input=fixture();
   input.offerings[0].meeting_minutes=120;
+  input.offerings[0].weekly_minutes=2040;
   const desired=Array.from({ length:17 },(_,i)=>({ id:'a-'+i,offering_id:'a' }));
   const first=preflight(input,'department',desired)[0];
   assert.equal(first.code,'ROOM_HOURS');
   assert.equal(first.required_hours,34);
   assert.equal(first.available_hours,30);
   assert.equal(first.blocking_meetings.length,16);
+});
+
+test('preflight reports shared teacher load after duties and rejects noncontiguous labs',()=>{
+  const input = fixture();
+  input.qualifications[1].teacher_id = 'Rao';
+  input.teachers[0].duties_minutes = 60;
+  input.teachers[0].weekly_limit_minutes = 120;
+  const desired = [{ id:'a-1',offering_id:'a' },{ id:'b-1',offering_id:'b' }];
+  const coverage = preflight(input,'department',desired).find(f=>f.code==='TEACHER_COVERAGE');
+  assert.equal(coverage?.required_hours,2);
+  assert.equal(coverage?.available_hours,1);
+  assert.equal(coverage?.blocking_meetings.length,2);
+
+  input.offerings[0].meeting_minutes = 120;
+  input.offerings[0].weekly_minutes = 120;
+  input.slots = input.slots.filter(s=>s.start_minute%120===0);
+  assert.ok(preflight(input,'department',desired).some(f=>f.code==='NO_CONTIGUOUS_SLOT'));
+});
+
+test('a removed meeting has a change penalty only when a baseline exists',()=>{
+  const input = fixture();
+  assert.equal(timetablePenalty(input,[],[baselineMeeting]),5);
+  assert.equal(timetablePenalty(input,[baselineMeeting],[]),0);
+});
+
+test('repair considers either side of a clash and keeps the approved time and teacher when possible',async()=>{
+  const input = fixture();
+  input.qualifications.push({ teacher_id:'Rao',course_id:'prog',department_id:'department' });
+  input.assignments.push({ offering_id:'b',teacher_id:'Rao' });
+  const originalB = { ...baselineMeeting,id:'b-1',offering_id:'b',teacher_id:'Kulkarni',locked:false };
+  const result = await solveTimetable(input,{ departmentId:'department',fixed:[],desired:[baselineMeeting,originalB],
+    original:[baselineMeeting,originalB],baseline:[baselineMeeting],maxChanges:1 });
+  assert.equal(result.hard.length,0);
+  assert.equal(result.unplaced.length,0);
+  assert.equal(result.changes,1);
 });
 
 test('whole sections clash with their lab groups while distinct groups can run in parallel',()=>{
@@ -59,6 +95,18 @@ test('whole sections clash with their lab groups while distinct groups can run i
   const input=fixture();
   input.rooms[0].capacity=10;
   assert.deepEqual(checkTimetable(input,[baselineMeeting],{ departmentId:'department' }).map(f=>f.code),['ROOM_CAPACITY']);
+});
+
+test('clashes across teaching terms require an overlapping occurrence',()=>{
+  const input = fixture();
+  Object.assign(input.term,{ starts_on:'2027-01-04',ends_on:'2027-01-08' });
+  input.published = [{ term_id:'other',department_id:'other',starts_on:'2027-01-05',ends_on:'2027-01-05',
+    meetings:[{ ...baselineMeeting,id:'outside' }] }];
+  assert.deepEqual(checkTimetable(input,[baselineMeeting],{ departmentId:'department' }).map(f=>f.code),
+    ['ROOM_CLASH','SECTION_CLASH','TEACHER_CLASH']);
+  input.published[0].starts_on='2027-01-06';
+  input.published[0].ends_on='2027-01-08';
+  assert.deepEqual(checkTimetable(input,[baselineMeeting],{ departmentId:'department' }),[]);
 });
 
 test('shared teacher totals combine assigned and scheduled minutes once and honor effective rules',()=>{

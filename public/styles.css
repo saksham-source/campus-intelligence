@@ -1148,6 +1148,10 @@ button.bank-queue-row {
   overflow-wrap: anywhere;
 }
 .phase-finding { background: var(--peach); color: var(--ink); padding: .65rem; border-radius: .45rem; }
+.phase-job progress { display: block; width: 100%; margin-block: .55rem; accent-color: var(--accent); }
+.phase-departures { display: grid; gap: .5rem; padding-inline-start: 1.25rem; }
+.phase-departures button { text-align: start; }
+.phase-departures p { margin: .2rem 0; }
 .phase-alert { color: var(--peach-ink); font-weight: 700; }
 .phase-good { color: var(--lime-ink); font-weight: 700; }
 .phase-room-map article { border: 1px solid var(--line); border-radius: .55rem; padding: .75rem; background: var(--surface-alt); }

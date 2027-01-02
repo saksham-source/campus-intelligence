@@ -5,9 +5,9 @@ import { one } from './db.js';
 import { missing, parse, Problem, reason, uuid, wantedVersion } from './errors.js';
 import { allows, requireIndependentApprover, requirePermission, requireResourcePermission } from './permissions.js';
 import { publish } from './jobs.js';
-import { academicTerm, addDays, campusToday, loadAcademicInput, lockAcademics, weekday } from './academic-load.js';
+import { academicTerm, addDays, campusToday, hours, loadAcademicInput, lockAcademics, weekday, workloadTotals } from './academic-load.js';
 import { academicScope, academicWorkspaces } from './workload-routes.js';
-import { checkTimetable, timeLabel } from './timetable-checker.js';
+import { checkTimetable, externalMeetings, splitAssignments, timeLabel } from './timetable-checker.js';
 import { compareMeetings, generationMeetings, meetingOptions, preflight } from './timetable-solver.js';
 import { currentPublication, displayMeetings, failure, insertDraft, publicVersion, publishVersion, storeFindings, timetableRow, versionDetail } from './timetable-records.js';
 
@@ -58,7 +58,13 @@ async function readVersion(db,ctx,row) {
   const base = row.base_id ? await timetableRow(db,row.base_id) : await currentPublication(db,row.term_id,row.department_id);
   const input = await loadAcademicInput(db,term);
   const findings = checkTimetable(input,row.meetings,{ departmentId:row.department_id });
+  const run = await one(db,`SELECT id FROM timetable_runs WHERE timetable_id=$1
+    AND status IN ('queued','running','stopping') ORDER BY id DESC LIMIT 1`,[row.id]);
+  const source = row.source_job && await one(db,`SELECT options->'original' AS meetings FROM timetable_runs
+    WHERE id=$1 AND options ? 'reviewBase'`,[row.source_job]);
+  const repairDiff = source && compareMeetings(displayMeetings(input,source.meetings),displayMeetings(input,row.meetings));
   return { ...versionDetail(input,row,base?.id===row.id ? null : base),findings,
+    active_run_id:run?.id ?? null,repair_diff:repairDiff ?? null,
     repair_suggestions:input.repairCells.filter(c=>input.offerings.some(o=>o.id===c.offering_id &&
       o.department_id===row.department_id && row.meetings.some(m=>m.offering_id===o.parent_id)))
       .map(c=>displayMeetings(input,[{ ...c,end_minute:c.start_minute+input.offerings.find(o=>o.id===c.offering_id).meeting_minutes }])[0]),
@@ -71,15 +77,19 @@ async function enqueueSolve(db,ctx,row,input,config) {
   }
   const saved = await one(db,`INSERT INTO timetable_runs (organization_id,timetable_id,total,input,options)
     VALUES ($1,$2,$3,$4,$5) RETURNING id,status,total,progress`,[ctx.organizationId,row.id,config.fixed.length+config.desired.length,
-    input,{ ...config,departmentId:row.department_id,sourceVersion:row.version }]);
+    input,{ ...config,departmentId:row.department_id,sourceVersion:row.version,
+      publicationBase:row.status==='published' ? row.id : row.base_id }]);
   const event = await publish(db,ctx,{ ...row,office:'timetable' },'timetable_solve',saved.id,'timetable_solve:'+saved.id,{ dispatch:true });
   await audit(db,ctx,'timetable.solve_queued','timetable',row.id,{ changes:{ engine:config.engine,total:saved.total } });
   return { http:202,body:{ ...saved,job_id:event.job_id } };
 }
 
-function preflightOrThrow(input,row,meetings) {
-  const external = input.published.filter(v=>v.term_id===input.term.id && v.department_id!==row.department_id).flatMap(v=>v.meetings);
-  const blockers = preflight(input,row.department_id,meetings,external);
+function blockersFor(input,row,desired,options) {
+  const external = externalMeetings(input,row.department_id);
+  return preflight(input,row.department_id,desired,external,options);
+}
+
+function rejectBlockers(blockers) {
   if (blockers.length) {
     const first = blockers[0];
     const message = first.code==='ROOM_HOURS'
@@ -89,26 +99,77 @@ function preflightOrThrow(input,row,meetings) {
   }
 }
 
-function repairTargets(input,row,findings,data) {
-  const priorities = findings.filter(f=>!f.code.endsWith('_CLASH')).flatMap(f=>f.meeting_ids);
-  const ids = new Set(priorities.filter(id=>row.meetings.some(m=>m.id===id && !m.locked)));
-  for (const f of findings) {
-    if (f.meeting_ids.some(id=>ids.has(id))) continue;
-    const pick = row.meetings.find(m=>f.meeting_ids.includes(m.id) && !m.locked);
-    if (pick) ids.add(pick.id);
+function repairPlans(input,row,findings,data) {
+  const selectedIds = new Set(findings.flatMap(f=>f.meeting_ids));
+  const targets = row.meetings.filter(m=>selectedIds.has(m.id) && !m.locked);
+  if (!targets.length) throw new Problem(422,'NO_MOVABLE_MEETINGS','Selected findings have no unlocked meeting to repair.');
+  const capacityIds = new Set(findings.filter(f=>f.code==='ROOM_CAPACITY').flatMap(f=>f.meeting_ids));
+  const children = Map.groupBy(input.offerings.filter(o=>o.parent_id),o=>o.parent_id);
+  const parents = data.allow_split_groups ? [...new Set(targets.filter(m=>capacityIds.has(m.id)).map(m=>m.offering_id))]
+    .filter(id=>children.has(id) && !row.meetings.some(m=>m.offering_id===id && m.locked)) : [];
+  // Preflight the unsplit plan and a bounded set of split combinations. Smallest plans go first.
+  const options = [[]];
+  for (const parent of parents) {
+    options.push(...options.slice(0,Math.max(0,15-options.length)).map(ids=>[...ids,parent]));
+    if (options.length>=15) break;
   }
-  if (!ids.size) throw new Problem(422,'NO_MOVABLE_MEETINGS','Selected findings have no unlocked meeting to repair.');
-  const fixed = row.meetings.filter(m=>!ids.has(m.id));
-  const desired = row.meetings.filter(m=>ids.has(m.id)).flatMap(m=>{
-    if (!data.allow_split_groups || !findings.some(f=>f.code==='ROOM_CAPACITY' && f.meeting_ids.includes(m.id))) return [m];
-    const child = input.offerings.filter(o=>o.parent_id===m.offering_id);
-    if (!child.length) return [m];
-    return child.map((o,i)=>({ ...m,id:i ? m.id+'-g'+(i+1) : m.id,offering_id:o.id }));
-  });
-  if (desired.length>data.max_changes && desired.length>ids.size) {
-    throw new Problem(422,'CHANGE_BUDGET','Increase the maximum changes to accommodate both groups.',{ fields:{ required:desired.length } });
+  if (parents.length && !options.some(ids=>ids.length===parents.length)) options.push(parents);
+  const occupiedIds = new Set([...row.meetings,...row.unplaced].map(m=>m.id));
+  const variants = [];
+  let firstBlockers;
+  let budgetRequired = Infinity;
+  for (const ids of options) {
+    const split = new Set(ids);
+    const keep = m=>m.locked || !selectedIds.has(m.id) && !split.has(m.offering_id);
+    const fixed = row.meetings.filter(keep);
+    const desired = [];
+    const planIds = new Set(occupiedIds);
+    let splitChanges = 0;
+    for (const m of [...row.meetings.filter(m=>!keep(m)),...row.unplaced]) {
+      if (!split.has(m.offering_id)) { desired.push(m); continue; }
+      const groups = children.get(m.offering_id);
+      const groupIds = new Set(groups.map(o=>o.group_id));
+      const parent = input.offerings.find(o=>o.id===m.offering_id);
+      if (input.roster.some(member=>member.section_id===parent.section_id && !groupIds.has(member.group_id))) {
+        firstBlockers ??= [{ code:'UNGROUPED_STUDENTS',course:parent.course,options:['Assign every student to a lab group'] }];
+        continue;
+      }
+      splitChanges += groups.length;
+      groups.forEach((o,i)=>{
+        let id = m.id;
+        if (i) {
+          let suffix = i+1;
+          do { id = m.id.slice(0,76)+'-g'+suffix++; } while (planIds.has(id));
+          planIds.add(id);
+        }
+        desired.push({ ...m,id,offering_id:o.id });
+      });
+    }
+    if (ids.some(id=>!desired.some(m=>children.get(id).some(o=>o.id===m.offering_id)))) continue;
+    if (splitChanges>data.max_changes) { budgetRequired=Math.min(budgetRequired,splitChanges); continue; }
+    const placements = { ...data.placement_constraints };
+    let suggested = 0;
+    for (const hint of input.repairCells) {
+      if (data.use_suggested_cells && desired.some(m=>m.offering_id===hint.offering_id)) {
+        placements[hint.offering_id] ??= hint;
+        suggested++;
+      }
+    }
+    const constraints = data.teacher_constraints ?? {};
+    const blockers = blockersFor(input,row,desired,{ fixed,placements,constraints,repair:true });
+    if (blockers.length) { firstBlockers ??= blockers; continue; }
+    variants.push({ fixed,desired,placements,constraints,splitCount:splitChanges,suggested });
   }
-  return { fixed,desired };
+  const suggestedCount = Math.max(0,...variants.map(v=>v.suggested));
+  if (data.use_suggested_cells && parents.length && !suggestedCount && Number.isFinite(budgetRequired)) {
+    throw new Problem(422,'CHANGE_BUDGET','Increase the maximum changes to accommodate the suggested placements.',
+      { fields:{ required:budgetRequired } });
+  }
+  if (!variants.length && Number.isFinite(budgetRequired)) {
+    throw new Problem(422,'CHANGE_BUDGET','Increase the maximum changes to accommodate the split plan.',{ fields:{ required:budgetRequired } });
+  }
+  if (!variants.length) rejectBlockers(firstBlockers ?? [{ code:'NO_REPAIR_PLAN' }]);
+  return variants.filter(v=>v.suggested===suggestedCount).sort((a,b)=>a.splitCount-b.splitCount);
 }
 
 export function timetableRoutes(api,secure) {
@@ -120,7 +181,7 @@ export function timetableRoutes(api,secure) {
     return { items:rows,term:{ id:term.id,name:term.name } };
   }));
   api.post('/timetables',secure(async (db,ctx,req)=>{
-    const data = parse(workspace.extend({ candidate:z.array(meeting).max(1000).optional() }),req.body);
+    const data = parse(workspace.extend({ candidate:z.array(meeting).min(1).max(1000).optional() }),req.body);
     await lockAcademics(db,ctx.organizationId);
     const { term,scope } = await selectedWorkspace(db,ctx,data,'timetable.draft');
     const current = await currentPublication(db,term.id,scope.department_id);
@@ -152,9 +213,8 @@ export function timetableRoutes(api,secure) {
   }));
   api.post('/timetables/runs/:id/stop',secure(async (db,ctx,req)=>{
     const { task } = await runAccess(db,ctx,req,'timetable.draft');
-    return await one(db,`UPDATE timetable_runs SET status=CASE WHEN status='queued' THEN 'stopped' ELSE 'stopping' END
-      WHERE id=$1 AND status IN ('queued','running') RETURNING id,status,progress,total`,[task.id]) ??
-      { id:task.id,status:task.status,progress:task.progress,total:task.total };
+    return await one(db,`UPDATE timetable_runs SET status=CASE status WHEN 'queued' THEN 'stopped'
+      WHEN 'running' THEN 'stopping' ELSE status END WHERE id=$1 RETURNING id,status,progress,total`,[task.id]);
   }));
   api.get('/timetables/:id',secure(async (db,ctx,req)=>readVersion(db,ctx,await editorRow(db,ctx,req,'timetable.check'))));
   api.get('/timetables/:id/export',secure(async (db,ctx,req)=>{
@@ -183,7 +243,7 @@ export function timetableRoutes(api,secure) {
     if (!proposed.length) throw new Problem(422,'NO_OFFERINGS','Set up course offerings and teaching slots first.');
     const fixed = [...locked.values()];
     const desired = proposed.filter(m=>!locked.has(m.id));
-    preflightOrThrow(input,row,[...fixed,...desired]);
+    rejectBlockers(blockersFor(input,row,desired,{ fixed }));
     const hard = checkTimetable(input,fixed,{ departmentId:row.department_id,structure:false });
     if (hard.length) throw failure({ conflicts:hard });
     return enqueueSolve(db,ctx,row,input,{ fixed,desired,baseline,original:row.meetings,engine:data.engine,compare:data.compare });
@@ -198,17 +258,10 @@ export function timetableRoutes(api,secure) {
     const findings = checkTimetable(input,row.meetings,{ departmentId:row.department_id });
     const selected = findings.filter(f=>data.conflict_ids.includes(f.id));
     if (selected.length!==new Set(data.conflict_ids).size) throw new Problem(409,'FINDINGS_CHANGED','Refresh the timetable findings before repairing.');
-    const { fixed,desired } = repairTargets(input,row,selected,data);
-    preflightOrThrow(input,row,[...fixed,...desired]);
+    const [primary,...variants] = repairPlans(input,row,selected,data);
     const baseline = input.published.find(v=>v.term_id===row.term_id && v.department_id===row.department_id)?.meetings ?? [];
-    const placements = { ...data.placement_constraints };
-    for (const hint of input.repairCells) {
-      if (data.use_suggested_cells && desired.some(m=>m.offering_id===hint.offering_id)) {
-        placements[hint.offering_id] ??= hint;
-      }
-    }
-    return enqueueSolve(db,ctx,row,input,{ fixed,desired,baseline,original:row.meetings,engine:'preference',
-      maxChanges:data.max_changes,constraints:data.teacher_constraints,placements });
+    return enqueueSolve(db,ctx,row,input,{ ...primary,variants,baseline,original:row.meetings,engine:'preference',
+      maxChanges:data.max_changes,reviewBase:row.id });
   }));
   api.get('/timetables/:id/meetings/:meeting/options',secure(async (db,ctx,req)=>{
     const row = await editorRow(db,ctx,req,'timetable.check');
@@ -219,13 +272,21 @@ export function timetableRoutes(api,secure) {
     if (m.locked && !kind) return { items:[] };
     const input = await loadAcademicInput(db,await academicTerm(db,row.term_id));
     const fixed = row.meetings.filter(m=>m.id!==id);
-    const external = input.published.filter(v=>v.term_id===row.term_id && v.department_id!==row.department_id).flatMap(v=>v.meetings);
+    const external = externalMeetings(input,row.department_id);
     const options = meetingOptions(input,m,{ fixed,external,forceAssigned:false })
+      .filter(({ candidate })=>compareMeetings([m],[candidate]).length)
       .filter(({ candidate })=>!kind || candidate.weekday===m.weekday && candidate.start_minute===m.start_minute &&
         candidate.room_id===m.room_id && candidate.teacher_id!==m.teacher_id)
       .filter(({ candidate })=>!checkTimetable(input,[...fixed,candidate],{ departmentId:row.department_id,structure:false })
         .some(f=>f.meeting_ids.includes(m.id))).slice(0,24);
-    return { items:displayMeetings(input,options.map(o=>o.candidate)) };
+    const items = displayMeetings(input,options.map(o=>o.candidate));
+    if (!kind) return { items };
+    return { items:items.map(candidate=>{
+      const meetings = [...fixed,candidate];
+      const load = workloadTotals(input,{ meetings,departmentId:row.department_id,assignments:splitAssignments(input,meetings) })
+        .get(candidate.teacher_id);
+      return { ...candidate,total_hours:hours(load.total),limit_hours:hours(load.limit) };
+    }) };
   }));
   api.patch('/timetables/:id/meetings/:meeting',secure(async (db,ctx,req)=>{
     const id = parse(meetingId,req.params.meeting);

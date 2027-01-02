@@ -101,6 +101,7 @@ export function createApp({ pool, settings, storage, report = () => {}, register
     next();
   });
   paymentWebhook(api,{ pool,settings });
+  api.post('/timetables',express.json({ limit:'384kb',inflate:false }));
   api.use(express.json({ limit: '32kb', inflate: false }));
   authRoutes(api, { pool, settings, dummyHash: hashPassword(token()) });
   registerSessionRoutes(api, secure, settings);
