@@ -16,6 +16,7 @@ export const roles = Object.freeze(Object.fromEntries(Object.entries({
     'admissions.jobs', 'admissions.history', 'admissions.guardian_contact', 'applications.review', 'applications.reject',
     'retention.read', 'retention.manage', 'rules.approve', 'offers.decide', 'documents.review',
     'timetable.check', 'timetable.approve', 'timetable.publish', 'policies.approve', 'workload.summary',
+    'schedule_notices.send', 'schedule_notices.approve_large', 'schedule_guardians.verify', 'timetable.jobs',
     'reports.admissions.aggregate', 'reports.student_campuses', 'reports.collection.aggregate', 'reports.collection.history', ...services],
   accounts: ['structure.read', 'accounts.read', 'accounts.write', 'accounts.files', 'accounts.jobs',
     'accounts.guardian_contact', 'accounts.history', 'admissions.finance_review', 'fee_plans.manage', 'bank_statements.import', 'payments.candidates',
@@ -23,7 +24,7 @@ export const roles = Object.freeze(Object.fromEntries(Object.entries({
   finance_head: ['structure.read', 'accounts.read', 'accounts.files', 'accounts.approve', 'accounts.export',
     'accounts.jobs', 'accounts.history', 'admissions.finance_review', 'payments.candidates', 'payment_adjustments.decide', 'reports.collection.aggregate', 'accounting_journal.export', ...services],
   timetable_coordinator: ['structure.read', 'timetable.draft', 'timetable.check', 'timetable.repair',
-    'timetable.compare', 'timetable.submit', ...services],
+    'timetable.compare', 'timetable.submit', 'schedule_notices.send', 'timetable.jobs', ...services],
   department_head: ['overview.read', 'structure.read', 'assignments.manage', 'workload.approve', 'workload.shared_totals', ...services],
   teacher: ['structure.read', 'timetable.teacher.read', 'availability.own.manage', 'timetable_changes.own.request', ...services],
   campus_admin: ['structure.read', 'bookings.approve', 'service_requests.assign', ...services],
@@ -34,7 +35,8 @@ export const roles = Object.freeze(Object.fromEntries(Object.entries({
   guardian: ['notices.linked.read', 'notices.linked.reply', 'fees.linked.read', 'consent.linked.manage', 'gateway.linked.start']
 }).map(([role, permissions]) => [role, Object.freeze(permissions)])));
 
-const organizationActions = new Set(['users.manage', 'audit.read', 'system.jobs', 'masters.manage', 'rules.propose', 'rules.approve', 'settings.apply']);
+const organizationActions = new Set(['users.manage', 'audit.read', 'system.jobs', 'masters.manage', 'rules.propose', 'rules.approve', 'settings.apply',
+  'schedule_guardians.verify']);
 
 // These facts come from the authenticated session and the owning module's current database state.
 const mobile = ctx => Boolean(ctx.actorId && ctx.verifiedMobileUserId === ctx.actorId);

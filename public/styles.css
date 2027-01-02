@@ -1164,6 +1164,19 @@ button.bank-queue-row {
 .phase-timeline li { padding: .3rem .6rem; border: 1px solid var(--line); border-radius: 1rem; color: var(--muted); }
 .phase-timeline li[data-done=true] { color: var(--lavender-ink); background: var(--lavender); }
 .phase-timeline li[aria-current=step] { font-weight: 700; border-color: var(--accent); }
+.schedule-notice-card { border: 1px solid var(--line); border-radius: .65rem; padding: 1rem; overflow-wrap: anywhere; }
+.schedule-notice-card h3, .schedule-preview h4 { margin: 0; }
+.schedule-notice-card p { margin: .45rem 0 .75rem; }
+.schedule-preview:not(:empty) { border-top: 1px solid var(--line); margin-top: .85rem; padding-top: .9rem; }
+.schedule-counts { display: flex; flex-wrap: wrap; gap: .55rem; margin: 0; }
+.schedule-counts > div { background: var(--surface-alt); border-radius: .45rem; padding: .45rem .75rem; }
+.schedule-counts dd { margin: .15rem 0 0; font-weight: 700; font-variant-numeric: tabular-nums; }
+.schedule-link-form form { margin-top: .75rem; }
+.schedule-portal-note { background: var(--blue); color: var(--blue-ink); border-radius: .55rem; padding: .75rem 1rem; }
+.schedule-portal-note p { margin: .25rem 0 0; color: inherit; }
+.schedule-guardian-meetings { list-style: none; margin: .55rem 0 0; padding: 0; }
+.schedule-guardian-meetings li { display: grid; gap: .2rem; padding-block: .55rem; border-top: 1px solid var(--line); }
+.schedule-guardian-meetings span { color: var(--muted); overflow-wrap: anywhere; }
 @media (max-width: 950px) { .phase-split { grid-template-columns: minmax(0, 1fr); } }
 @media (max-width: 540px) {
   .phase-metrics { grid-template-columns: repeat(2,minmax(0,1fr)); }

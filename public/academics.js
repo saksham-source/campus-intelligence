@@ -508,8 +508,12 @@ export function academicsUI({ element:el,api,notice,has,field,select,action,subm
   }
 
   async function personal() {
-    const data=await api('/timetables/mine');
+    const [data,notices]=await Promise.all([api('/timetables/mine'),api('/notices/schedule/mine')]);
+    const messagesByVersion=Map.groupBy(notices.items,row=>row.timetable_id);
     const schedule=data.items.length ? data.items.map(item=>panel(item.term+' · Version '+item.number,
+      item.groups.length>0 && el('div',{ class:'phase-line' },item.groups.map(name=>state('Group '+name))),
+      (messagesByVersion.get(item.id) ?? []).map(row=>el('aside',{ class:'schedule-portal-note' },
+        el('strong',{},row.kind==='enrollment' ? 'Enrollment confirmed' : 'Timetable updated'),text(row.message))),
       timetableGrid(item,null,null),exports(item,'/timetables/mine/export?version_id='+item.id))) :
       [panel('Published timetable',empty('Your timetable will appear after your department publishes it.'))];
     if (!has('availability.own.manage')) return el('div',{ class:'stack' },schedule);

@@ -224,7 +224,7 @@ async function historyRows(db,access,filters,cursor,limit) {
         OR split_part(e.action,'.',1) IN ('application','document','enquiry','ai','official_verification') THEN 'admissions'
       WHEN ap.kind='payment_reversal' OR e.object_type IN ('payment_adjustment','fee_plan','accounting_journal','collection_report','bank_payment','bank_import','bank_import_line')
         OR split_part(e.action,'.',1) IN ('payment','fee','bank','ledger','receipt') THEN 'accounts'
-      WHEN split_part(e.action,'.',1) IN ('timetable','workload') THEN 'timetable'
+      WHEN split_part(e.action,'.',1) IN ('timetable','workload','schedule_guardian','schedule_notice') THEN 'timetable'
       WHEN split_part(e.action,'.',1) IN ('booking','service_request') THEN 'campus_desk'
       WHEN split_part(e.action,'.',1) IN ('opening','shortlist') THEN 'placement'
       WHEN split_part(e.action,'.',1) IN ('user','master','rule','setting','audit') THEN 'administration'

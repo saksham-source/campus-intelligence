@@ -3,6 +3,17 @@ import { occupiedTimes, checkTimetable } from '../src/timetable-checker.js';
 import { campusToday,loadAcademicInput } from '../src/academic-load.js';
 import { displayMeetings } from '../src/timetable-records.js';
 
+async function seedSectionCGroup(db,term,sectionId,departmentId) {
+  if (!term || !sectionId) return;
+  const group = await one(db,`INSERT INTO academic_groups
+    (organization_id,campus_id,department_id,term_id,section_id,name)
+    VALUES ($1,$2,$3,$4,$5,'C1') ON CONFLICT DO NOTHING RETURNING id`,
+  [term.organization_id,term.campus_id,departmentId,term.id,sectionId]);
+  if (group) await db.query(`INSERT INTO academic_group_members (organization_id,term_id,section_id,group_id,student_id)
+    SELECT $1,$2,$3,$4,student_id FROM academic_roster WHERE section_id=$3 ON CONFLICT DO NOTHING`,
+  [term.organization_id,term.id,sectionId,group.id]);
+}
+
 export async function seedAcademics(pool,slug,hash) {
   if (slug!=='malwa') return;
   const tenant = await one(pool,'SELECT id,system_actor_id AS actor FROM campus.tenant_directory WHERE slug=$1',[slug]);
@@ -19,7 +30,11 @@ export async function seedAcademics(pool,slug,hash) {
     const term = await one(db,`INSERT INTO academic_terms (organization_id,campus_id,name,starts_on,ends_on)
       VALUES ($1,$2,'DCA teaching term',$3,$4) ON CONFLICT (organization_id,campus_id,name) DO NOTHING RETURNING *`,
     [organization,campus,start,end]);
-    if (!term) return;
+    if (!term) {
+      const existing = await one(db,"SELECT * FROM academic_terms WHERE campus_id=$1 AND name='DCA teaching term'",[campus]);
+      const valid = await one(db,"SELECT id FROM sections WHERE intake_id=$1 AND name='Section C'",[intake]);
+      return seedSectionCGroup(db,existing,valid?.id,department);
+    }
     await db.query(`INSERT INTO campus_operations_settings (organization_id,campus_id,emergency_contact)
       VALUES ($1,$2,'Campus security · extension 221 (demo)') ON CONFLICT DO NOTHING`,[organization,campus]);
     const registrar = await one(db,"SELECT id FROM users WHERE email='registrar@malwa.example'");
@@ -45,6 +60,7 @@ export async function seedAcademics(pool,slug,hash) {
         (organization_id,campus_id,department_id,term_id,section_id,name) VALUES ($1,$2,$3,$4,$5,$6) RETURNING *`,
       [organization,campus,department,term.id,b.id,name]));
     }
+    await seedSectionCGroup(db,term,c.id,department);
     const members = (await db.query(`SELECT s.id FROM academic_roster r JOIN students s ON s.id=r.student_id
       WHERE r.section_id=$1 AND s.student_no LIKE 'STU-SECTION-B-%' ORDER BY s.student_no`,[b.id])).rows;
     for (const [index,student] of members.entries()) {

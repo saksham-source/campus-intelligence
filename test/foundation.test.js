@@ -1,4 +1,5 @@
 import { consumeAllocation, consumeEnrollment, solveTimetableAdapter } from '../src/timetable-records.js';
+import { deliverScheduleNotice, prepareScheduleNotice } from '../src/schedule-notices.js';
 import { addDays,campusToday } from '../src/academic-load.js';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
@@ -64,8 +65,9 @@ const worker = makeWorker({
     student_enrolled: consumeEnrollment,
     allocation_approved: consumeAllocation,
     timetable_solve: solveTimetableAdapter,
-    timetable_published: async () => {},
-    timetable_notice_ready: async () => {},
+    timetable_published: prepareScheduleNotice,
+    timetable_notice_ready: prepareScheduleNotice,
+    schedule_notice_delivery: deliverScheduleNotice,
     legacy_exchange:legacyImportAdapter(settings),
     gateway_refund:gatewayRefundAdapter(settings),
     payment_gateway: async ({ job,run,idempotencyKey }) => {
@@ -1742,8 +1744,8 @@ test('the Sanjay Verma bank line replays RCT-2026-1129 and hands Section B to th
     await db.query('INSERT INTO applicant_mobiles (organization_id,user_id,mobile_key) VALUES ($1,$2,$3)',
       [malwa.id,user.id,mobileKey(settings,malwa.id,caseMobile)]);
     const app = await one(db,`INSERT INTO applications
-      (organization_id,campus_id,department_id,programme_id,intake_id,application_no,full_name,owner_id,status,checklist,created_by,updated_by)
-      VALUES ($1,$2,$3,$4,$5,'APP-2026-0187','Riya Verma',$6,'offered',ARRAY['mark_sheet','photo','identity','transfer_certificate'],$7,$7) RETURNING id,version`,
+      (organization_id,campus_id,department_id,programme_id,intake_id,application_no,full_name,birth_date,owner_id,status,checklist,created_by,updated_by)
+      VALUES ($1,$2,$3,$4,$5,'APP-2026-0187','Riya Verma','2008-03-14',$6,'offered',ARRAY['mark_sheet','photo','identity','transfer_certificate'],$7,$7) RETURNING id,version`,
     [malwa.id,main.campus_id,main.id,original.programme_id,original.intake_id,user.id,malwa.system_actor_id]);
     const section = await one(db,"SELECT id FROM sections WHERE intake_id=$1 AND name='Section B'",[original.intake_id]);
     const registrar = await one(db,"SELECT id FROM users WHERE email='registrar@malwa.example'");
@@ -1897,6 +1899,9 @@ test('the Sanjay Verma bank line replays RCT-2026-1129 and hands Section B to th
   assert.equal(stale.body.error.fields.cells.length,64);
   expect(await api(leena,ready+'/approve',{ method:'POST',version:checked.version+1,body:{} }),403);
   const submitted = expect(await api(coordinator,ready+'/submit',{ method:'POST',version:checked.version,body:{} }),200);
+  assert.equal(submitted.comparison.changed,2);
+  assert.equal(submitted.comparison.total,64);
+  assert.equal(expect(await api(kulkarni,'/timetables/mine'),200).items[0].number,2);
   const approved = expect(await api(registrar,ready+'/approve',{ method:'POST',version:submitted.version,body:{} }),200);
   const publishedBefore = expect(await api(riya,'/timetables/mine'),200).items[0];
   assert.equal(publishedBefore.number,2);
@@ -1908,6 +1913,7 @@ test('the Sanjay Verma bank line replays RCT-2026-1129 and hands Section B to th
   assert.equal(published.number,4);
   const current = expect(await api(riya,'/timetables/mine'),200).items[0];
   assert.equal(current.number,4);
+  assert.deepEqual(current.groups,['B2']);
   assert.ok(current.meetings.some(m=>m.group==='B2'));
   assert.ok(!current.meetings.some(m=>m.group==='B1'));
   await worker({ batch:100 });
@@ -1917,6 +1923,45 @@ test('the Sanjay Verma bank line replays RCT-2026-1129 and hands Section B to th
     (SELECT count(*)::int FROM timetable_notices WHERE timetable_id=$1 AND student_id=$2::uuid) AS notices`,
   [published.id,enrolled.student_id]));
   assert.deepEqual(evidence,{ publish_events:1,notices:1 });
+  const student = await inTenant(malwa,db=>one(db,'SELECT student_no FROM students WHERE id=$1',[enrolled.student_id]));
+  const guardian = await staff('guardian-sanjay');
+  const denied = await staff('guardian-schedule-demo');
+  for (const address of ['guardian-sanjay','guardian-schedule-demo']) {
+    const body = { student_no:student.student_no,guardian_email:address+'@malwa.example',
+      action:'verify',reason:'Synthetic in-person identity verification' };
+    expect(await api(coordinator,'/notices/guardian-links',{ method:'PUT',body }),403);
+    expect(await api(registrar,'/notices/guardian-links',{ method:'PUT',body }),200);
+  }
+  const sharing = expect(await api(riya,'/notices/sharing'),200);
+  const link = sharing.items.find(row=>row.guardian==='Sanjay Kumar Verma');
+  const share = (client,granted)=>api(client,'/notices/sharing/'+link.id,{ method:'PUT',
+    body:{ granted,privacy_version:sharing.privacy_version } });
+  expect(await share(denied,true),403);
+  expect(await share(riya,true),200);
+  const batch = expect(await api(coordinator,'/notices/schedule'),200).items.find(row=>row.kind==='publication');
+  const body = { source_event_id:batch.id };
+  expect(await api(guardian,'/notices/preview',{ method:'POST',body }),403);
+  expect(await api(east,'/notices/preview',{ method:'POST',body }),403);
+  const preview = expect(await api(coordinator,'/notices/preview',{ method:'POST',body }),200);
+  assert.equal(preview.counts.eligible,1);
+  assert.equal(preview.counts.consent_required,1);
+  const dispatch = { method:'POST',body:{ ...body,preview_id:preview.id } };
+  expect(await api(registrar,'/notices/send',dispatch),409,'PREVIEW_REQUIRED');
+  for (const status of await Promise.all([api(coordinator,'/notices/send',dispatch),api(coordinator,'/notices/send',dispatch)])) {
+    expect(status,202);
+  }
+  await worker({ batch:100 });
+  const received = expect(await api(guardian,'/notices/guardian'),200).items;
+  assert.equal(received.length,1);
+  assert.equal(received[0].number,4);
+  assert.ok(received[0].meetings.some(m=>m.group==='B2'));
+  assert.ok(received[0].meetings.every(m=>m.section==='Section B' && m.group!=='B1'));
+  assert.deepEqual(expect(await api(denied,'/notices/guardian'),200).items,[]);
+  assert.equal(expect(await api(riya,'/notices/schedule/mine'),200).items[0].kind,'publication');
+  assert.equal(expect(await api(rao,'/notices/schedule/mine'),200).items[0].kind,'publication');
+  assert.deepEqual(expect(await api(leena,'/notices/schedule/mine'),200).items,[]);
+  expect(await share(riya,false),200);
+  assert.deepEqual(expect(await api(guardian,'/notices/guardian'),200).items,[]);
 });
 
 test('a two-document offer is accepted and settled once through signed sandbox gateway recovery',async () => {
@@ -2184,7 +2229,7 @@ test('Campus Desk enforces buffered booking, concurrent requests, private photos
   assert.deepEqual(expect(await api(requester,path),200).history.map(e=>e.action),['received','photo_received','assign','resolved','reopened']);
 });
 
-test('an incoming student with room to fit receives one notice for the existing publication',async()=>{
+test('a valid enrollment keeps its publication, assigns a group, and rechecks consent when delivering',async()=>{
   const actor = malwa.system_actor_id;
   const handle = 'timetable-newcomer-'+randomUUID().slice(0,6);
   const fixture = await inTenant(malwa,async db=>{
@@ -2197,10 +2242,10 @@ test('an incoming student with room to fit receives one notice for the existing 
     await db.query(`INSERT INTO role_grants (organization_id,user_id,role,created_by,updated_by)
       VALUES ($1,$2,'student',$3,$3)`,[malwa.id,user.id,actor]);
     const student = await one(db,`INSERT INTO students (organization_id,user_id,student_no,created_by,updated_by)
-      VALUES ($1,$2,$3,$4,$4) RETURNING id`,[malwa.id,user.id,'TTC-'+randomUUID(),actor]);
+      VALUES ($1,$2,$3,$4,$4) RETURNING id,student_no`,[malwa.id,user.id,'TTC-'+randomUUID(),actor]);
     const application = await one(db,`INSERT INTO applications
-      (organization_id,campus_id,department_id,programme_id,intake_id,owner_id,full_name,status,checklist,created_by,updated_by)
-      VALUES ($1,$2,$3,$4,$5,$6,'Synthetic student','enrolled',ARRAY['mark_sheet'],$7,$7) RETURNING id`,
+      (organization_id,campus_id,department_id,programme_id,intake_id,owner_id,full_name,birth_date,status,checklist,created_by,updated_by)
+      VALUES ($1,$2,$3,$4,$5,$6,'Synthetic student','2006-03-14','enrolled',ARRAY['mark_sheet'],$7,$7) RETURNING id`,
     [malwa.id,section.campus_id,section.department_id,section.programme_id,section.intake_id,user.id,actor]);
     await db.query(`INSERT INTO admission_offers (organization_id,intake_id,application_id,section_id,reply_by,reason,decided_by)
       VALUES ($1,$2,$3,$4,clock_timestamp()+interval '1 day','Synthetic valid schedule fixture',$5)`,
@@ -2218,11 +2263,13 @@ test('an incoming student with room to fit receives one notice for the existing 
     return { student,section,application,event,before };
   });
   await worker({ batch:100 });
+  await worker({ batch:100 });
   const replay = { job:{ event_id:fixture.event.event_id,object_id:fixture.application.id },run:task=>inTenant(malwa,task) };
   await consumeEnrollment(replay);
   const newcomer = await staff(handle);
   const schedule=expect(await api(newcomer,'/timetables/mine'),200).items[0];
   assert.equal(schedule.id,fixture.before.id);
+  assert.deepEqual(schedule.groups,['C1']);
   assert.ok(schedule.meetings.every(m=>m.section_id===fixture.section.id));
   const evidence = await inTenant(malwa,db=>one(db,`SELECT
     (SELECT count(*)::int FROM timetable_versions WHERE term_id=v.term_id) AS versions,
@@ -2231,6 +2278,72 @@ test('an incoming student with room to fit receives one notice for the existing 
       AND payload->'affected_student_ids' @> to_jsonb(ARRAY[$2::text])) AS events
     FROM timetable_versions v WHERE v.id=$1`,[fixture.before.id,fixture.student.id]));
   assert.deepEqual(evidence,{ versions:fixture.before.versions,notices:1,events:1 });
+  assert.deepEqual(expect(await api(newcomer,'/notices/schedule/mine'),200).items.map(row=>row.kind),['enrollment']);
+  assert.deepEqual(expect(await api(await staff('leena'),'/notices/schedule/mine'),200).items,[]);
+  const coordinator = await staff('timetable');
+  const registrar = await staff('registrar');
+  const guardian = await staff('guardian-schedule-demo');
+  const batch = expect(await api(coordinator,'/notices/schedule'),200).items.find(row=>row.kind==='enrollment');
+  const selection = { source_event_id:batch.id };
+  const preview = ()=>api(coordinator,'/notices/preview',{ method:'POST',body:selection });
+  assert.deepEqual(expect(await preview(),200).counts,{ unlinked:1 });
+  expect(await api(registrar,'/notices/guardian-links',{ method:'PUT',
+    body:{ student_no:fixture.student.student_no,guardian_email:'guardian-schedule-demo@malwa.example',action:'verify',
+      reason:'Synthetic in-person identity verification' } }),200);
+  const choices = expect(await api(newcomer,'/notices/sharing'),200);
+  const share = granted=>api(newcomer,'/notices/sharing/'+choices.items[0].id,{ method:'PUT',
+    body:{ granted,privacy_version:choices.privacy_version } });
+  const refused = expect(await preview(),200);
+  assert.deepEqual(refused.counts,{ consent_required:1 });
+  const send = id=>api(coordinator,'/notices/send',{ method:'POST',body:{ ...selection,preview_id:id } });
+  expect(await send(refused.id),422,'NO_ELIGIBLE_GUARDIANS');
+  expect(await share(true),200);
+  const allowed = expect(await preview(),200);
+  assert.deepEqual(allowed.counts,{ eligible:1 });
+  expect(await send(allowed.id),202);
+  expect(await share(false),200);
+  await worker({ batch:100 });
+  assert.deepEqual(expect(await api(guardian,'/notices/guardian'),200).items,[]);
+  const sent = expect(await api(coordinator,'/notices/schedule'),200).items.find(row=>row.id===batch.id);
+  assert.deepEqual([sent.delivery_status,sent.delivered,sent.skipped],['succeeded',0,1]);
+
+  const later = await inTenant(malwa,async db=>{
+    const section = fixture.section;
+    const room = await one(db,`SELECT id,capacity FROM rooms WHERE campus_id=$1 AND name='Room 103'`,[section.campus_id]);
+    await db.query('UPDATE rooms SET capacity=13 WHERE id=$1',[room.id]);
+    const student = await one(db,`INSERT INTO students (organization_id,student_no,created_by,updated_by)
+      VALUES ($1,$2,$3,$3) RETURNING id`,[malwa.id,'TTC-'+randomUUID(),actor]);
+    const application = await one(db,`INSERT INTO applications
+      (organization_id,campus_id,department_id,programme_id,intake_id,full_name,status,checklist,created_by,updated_by)
+      VALUES ($1,$2,$3,$4,$5,'Later synthetic student','enrolled',ARRAY['mark_sheet'],$6,$6) RETURNING id`,
+    [malwa.id,section.campus_id,section.department_id,section.programme_id,section.intake_id,actor]);
+    await db.query(`INSERT INTO admission_offers (organization_id,intake_id,application_id,section_id,reply_by,reason,decided_by)
+      VALUES ($1,$2,$3,$4,clock_timestamp()+interval '1 day','Synthetic later enrollment fixture',$5)`,
+    [malwa.id,section.intake_id,application.id,section.id,actor]);
+    await db.query(`INSERT INTO section_enrollments (organization_id,intake_id,section_id,student_id,application_id)
+      VALUES ($1,$2,$3,$4,$5)`,[malwa.id,section.intake_id,section.id,student.id,application.id]);
+    await db.query(`INSERT INTO student_campus_records (organization_id,student_id,campus_id,department_id,created_by,updated_by)
+      VALUES ($1,$2,$3,$4,$5,$5)`,[malwa.id,student.id,section.campus_id,section.department_id,actor]);
+    const event = await publish(db,{ organizationId:malwa.id,actorId:actor,requestId:randomUUID() },
+      { ...section,office:'admissions' },'student_enrolled',application.id,'student_enrolled:'+application.id,
+      { payload:{ section_id:section.id,student_id:student.id } });
+    return { room,student,event };
+  });
+  try {
+    const job = { event_id:later.event.event_id };
+    await Promise.all([0,1].map(()=>consumeEnrollment({ job,run:task=>inTenant(malwa,task) })));
+    const live = expect(await api(newcomer,'/timetables/mine'),200).items[0];
+    assert.equal(live.id,schedule.id);
+    assert.ok(live.findings.length>0 && live.findings.every(f=>f.code==='ROOM_CAPACITY' &&
+      f.students===14 && f.capacity===13));
+    const result = await inTenant(malwa,db=>one(db,`SELECT
+      (SELECT count(*)::int FROM timetable_versions WHERE base_id=$1 AND status='draft') AS drafts,
+      (SELECT count(*)::int FROM timetable_notices WHERE timetable_id=$1 AND student_id=$2) AS notices`,
+    [live.id,later.student.id]));
+    assert.deepEqual(result,{ drafts:1,notices:0 });
+  } finally {
+    await inTenant(malwa,db=>db.query('UPDATE rooms SET capacity=$2 WHERE id=$1',[later.room.id,later.room.capacity]));
+  }
 });
 
 test('timetable resource changes record findings against an immutable live schedule',async()=>{

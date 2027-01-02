@@ -14,7 +14,7 @@ const policies = {
   accounting_journal: { delays: [], recovery: 'Confirm the journal number with Accounts before replaying the exchange.' },
   legacy_exchange: { delays: [15,60], recovery: 'Review the source rows with Accounts before replaying the exchange.' }
 };
-const builtIn = { gateway_refund:'payment_gateway', 'file.store': 'storage', 'file.delete': 'storage', 'record.approved': 'internal', 'record.corrected': 'internal', first_instalment_paid:'internal', student_enrolled:'internal', allocation_approved:'internal', timetable_solve:'internal', timetable_published:'internal', timetable_notice_ready:'internal' };
+const builtIn = { gateway_refund:'payment_gateway', 'file.store': 'storage', 'file.delete': 'storage', 'record.approved': 'internal', 'record.corrected': 'internal', first_instalment_paid:'internal', student_enrolled:'internal', allocation_approved:'internal', timetable_solve:'internal', timetable_published:'internal', timetable_notice_ready:'internal', schedule_notice_delivery:'internal' };
 const terminalCodes = new Set(['FILE_REJECTED', 'FILE_UNAVAILABLE', 'ADAPTER_UNCONFIGURED', 'MANUAL_REVIEW', 'BANK_SCOPE_CHANGED']);
 
 export class AdapterFailure extends Error {
@@ -63,14 +63,15 @@ const jobView = `j.id,j.integration,j.status,j.attempts,j.max_retries,j.last_err
 export function jobRoutes(router, secure) {
   router.get('/jobs', secure(async (db, ctx, req) => {
     const { limit = 25, cursor } = parse(page, req.query);
-    const scopes = ['system','admissions','accounts'].map(office => permissionScopes(ctx, office + '.jobs'));
+    const scopes = ['system','admissions','accounts','timetable'].map(office => permissionScopes(ctx, office + '.jobs'));
     if (scopes.every(scope => scope === '[]')) requirePermission(ctx, 'system.jobs', { type: 'job' });
     const rows = (await db.query(`SELECT ${jobView} FROM jobs j JOIN outbox o ON (j.organization_id,j.event_id)=(o.organization_id,o.id)
       LEFT JOIN office_alerts a ON (a.organization_id,a.job_id)=(j.organization_id,j.id)
       WHERE ($1::uuid IS NULL OR j.id>$1) AND
         ((o.office='system' AND ${scopeSQL('o', 2)}) OR (o.office='admissions' AND ${scopeSQL('o', 3)}) OR
-         (o.office='accounts' AND ${scopeSQL('o', 4)}))
-      ORDER BY j.id LIMIT $5`, [cursor ?? null, ...scopes, limit + 1])).rows;
+         (o.office='accounts' AND ${scopeSQL('o', 4)}) OR
+         (o.office='timetable' AND ${scopeSQL('o', 5)}))
+      ORDER BY j.id LIMIT $6`, [cursor ?? null, ...scopes, limit + 1])).rows;
     await audit(db, ctx, 'job.list_read', 'job', null, { changes: { count: Math.min(limit, rows.length) } });
     return paginate(rows, limit);
   }));
@@ -92,6 +93,9 @@ export function jobRoutes(router, secure) {
     if (!reference) throw missing('job', id);
     const scope = jobScope(ctx, reference);
     let retryCapability = reference.office === 'system' ? 'system.jobs' : reference.office + '.write';
+    if (reference.office==='timetable') {
+      retryCapability = reference.event_type==='timetable_solve' ? 'timetable.draft' : 'schedule_notices.send';
+    }
     if (reference.event_type === 'file.delete' && await one(db,'SELECT job_id FROM deletion_request_files WHERE job_id=$1',[id])) {
       retryCapability = 'retention.manage';
     }

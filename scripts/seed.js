@@ -69,6 +69,19 @@ async function seedTenant(slug, name, campusNames, hash) {
   });
 }
 
+async function seedScheduleGuardians(hash) {
+  const { id,system_actor_id:actor } = await one(pool,"SELECT id,system_actor_id FROM campus.tenant_directory WHERE slug='malwa'");
+  await transaction(pool,id,async db=>{
+    for (const [address,name] of [['guardian-sanjay','Sanjay Kumar Verma'],['guardian-schedule-demo','Schedule Demo Guardian']]) {
+      const user = await one(db,`INSERT INTO users (organization_id,email,name,password_hash,status,created_by,updated_by)
+        VALUES ($1,$2,$3,$4,'active',$5,$5) ON CONFLICT (organization_id,email) DO UPDATE
+        SET password_hash=excluded.password_hash RETURNING id`,[id,address+'@malwa.example',name,hash,actor]);
+      await db.query(`INSERT INTO role_grants (organization_id,user_id,role,created_by,updated_by)
+        VALUES ($1,$2,'guardian',$3,$3) ON CONFLICT DO NOTHING`,[id,user.id,actor]);
+    }
+  });
+}
+
 try {
   const hash = await hashPassword(DEMO_PASSWORD);
   await seedTenant('malwa', 'Malwa Institute', ['Main Campus','East Campus'], hash);
@@ -79,6 +92,7 @@ try {
     await seedBankDemo(pool,slug,securityKey);
     await seedAcademics(pool,slug,hash);
   }
+  await seedScheduleGuardians(hash);
   console.log('Synthetic organizations available: malwa and riverdale.');
 } finally {
   await pool.end();

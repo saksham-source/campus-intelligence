@@ -2,6 +2,7 @@ import express from 'express';
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import { lockAcademics } from './academic-load.js';
+import { publicationsForSection, recheckRoster } from './timetable-records.js';
 import { audit } from './audit.js';
 import { getActiveGrants } from './auth.js';
 import { statementMoney } from './bank-statement.js';
@@ -198,6 +199,10 @@ export function legacyImportAdapter(settings) {
     const verified = await one(db,`SELECT count(*)::int AS roster,coalesce(sum(opening_paise),0)::bigint AS balance
       FROM legacy_opening_balances WHERE import_id=$1`,[intake.id]);
     if (verified.roster!==intake.expected_rows || verified.balance!==intake.expected_balance_paise) throw new AdapterFailure('MANUAL_REVIEW');
+    for (const name of groups.keys()) {
+      const section = { ...intake,id:sections.get(name).id };
+      for (const publication of await publicationsForSection(db,section)) await recheckRoster(db,section,publication);
+    }
     await db.query("UPDATE legacy_imports SET status='imported',imported_at=clock_timestamp(),staged_rows=NULL WHERE id=$1",[intake.id]);
     await audit(db,ctx,'legacy_import.imported',type,intake.id,{ changes:{ rows:verified.roster,balance_paise:verified.balance } });
   });

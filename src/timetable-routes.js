@@ -389,11 +389,13 @@ async function personalTimetable(db,ctx,req,data) {
   for (const row of rows) {
     const input = row.published_view ? null : await loadAcademicInput(db,await academicTerm(db,row.term_id));
     const details = row.published_view?.meetings ?? displayMeetings(input,row.meetings);
-    const rights = student ? (await db.query(`SELECT e.section_id,m.group_id FROM section_enrollments e
+    const rights = student ? (await db.query(`SELECT e.section_id,m.group_id,g.name AS group FROM section_enrollments e
       JOIN sections s ON s.id=e.section_id JOIN student_campus_records r ON r.student_id=e.student_id
         AND r.campus_id=s.campus_id AND r.department_id=s.department_id AND r.left_on IS NULL AND r.anonymized_at IS NULL
       LEFT JOIN academic_group_members m ON m.term_id=$1 AND m.section_id=e.section_id AND m.student_id=e.student_id
-      WHERE e.student_id=$2 AND s.department_id=$3`,[row.term_id,student.id,row.department_id])).rows : [];
+      LEFT JOIN academic_groups g ON g.id=m.group_id
+      WHERE e.student_id=$2 AND s.department_id=$3 AND s.campus_id=$4`,
+    [row.term_id,student.id,row.department_id,row.campus_id])).rows : [];
     const teacherScope = { ...row,teacher_user_id:ctx.actorId };
     const teacherRole = isTeacher && (allows(ctx,'timetable.teacher.read',teacherScope) ||
       ctx.grants.some(g=>g.role==='teacher' && (!g.campus_id || g.campus_id===row.campus_id)));
@@ -407,7 +409,9 @@ async function personalTimetable(db,ctx,req,data) {
         const meetings = finding.meeting_ids.filter(id=>visibleIds.has(id));
         return meetings.length ? [{ ...finding,meeting_ids:meetings }] : [];
       });
-      items.push({ ...publicVersion(row),term:row.term_name,starts_on:row.starts_on,ends_on:row.ends_on,
+      const sections = new Set(visible.map(m=>m.section_id));
+      const groups = [...new Set(rights.filter(r=>r.group && sections.has(r.section_id)).map(r=>r.group))].sort();
+      items.push({ ...publicVersion(row),term:row.term_name,starts_on:row.starts_on,ends_on:row.ends_on,groups,
         meetings:visible,findings,slots:row.published_view?.slots ?? input.slots });
     }
   }

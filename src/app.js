@@ -28,6 +28,7 @@ import { retentionRoutes } from './retention.js';
 import { adminRoutes } from './admin.js';
 import { authRoutes, registerSessionRoutes, secured } from './auth.js';
 import { one } from './db.js';
+import { scheduleNoticeRoutes } from './schedule-notices.js';
 import { Problem } from './errors.js';
 import { jobRoutes } from './jobs.js';
 import { recordRoutes } from './records.js';
@@ -126,6 +127,7 @@ export function createApp({ pool, settings, storage, report = () => {}, register
   enrollmentWorkspaceRoutes(api, secure, settings);
   workloadRoutes(api, secure);
   timetableRoutes(api, secure);
+  scheduleNoticeRoutes(api, secure);
   campusOperationsRoutes(api, secure, { settings,storage,rawFiles });
   financeCorrectionRoutes(api, secure, settings);
   bankRoutes(api, secure, settings, rawFiles, scanBankStatement, bankReceiptDate);

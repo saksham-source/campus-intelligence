@@ -1,4 +1,5 @@
 import { consumeAllocation, consumeEnrollment, solveTimetableAdapter } from './timetable-records.js';
+import { deliverScheduleNotice, prepareScheduleNotice } from './schedule-notices.js';
 import { legacyImportAdapter } from './legacy-exchange.js';
 import { gatewayRefundAdapter } from './finance-corrections.js';
 import { gatewayCaptureAdapter } from './payment-gateway.js';
@@ -35,8 +36,9 @@ try {
       student_enrolled: consumeEnrollment,
       allocation_approved: consumeAllocation,
       timetable_solve: solveTimetableAdapter,
-      timetable_published: async () => {},
-      timetable_notice_ready: async () => {}
+      timetable_published: prepareScheduleNotice,
+      timetable_notice_ready: prepareScheduleNotice,
+      schedule_notice_delivery: deliverScheduleNotice
     }
   });
   log('worker.started');
