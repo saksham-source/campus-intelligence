@@ -5,8 +5,9 @@ const duration = m => time(m.start_minute)+'–'+time(m.end_minute);
 const groupLabel = m => [m.section,m.group].filter(Boolean).join(' / ');
 const params = values => new URLSearchParams(Object.entries(values).filter(([,value])=>value!==undefined && value!==null));
 const post = (api,path,data,version) => api(path,{ method:'POST',data,version });
+const reviewLink = id=>'/?timetable='+id+'#timetable-studio';
 
-export function academicsUI({ element:el,api,notice,has,field,select,action,submitForm,submitButton,panel,empty,state,date }) {
+export function academicsUI({ element:el,api,notice,has,field,select,action,submitForm,submitButton,panel,empty,state,date,openScreen }) {
   const buttons = (...items) => el('div',{ class:'phase-actions' },items);
   const grid = (...items) => el('div',{ class:'phase-fields' },items);
   const text = (message,className='muted')=>el('p',{ class:className },message);
@@ -14,13 +15,13 @@ export function academicsUI({ element:el,api,notice,has,field,select,action,subm
   const role = { edit:()=>has('timetable.draft'),approve:()=>has('timetable.approve'),manage:()=>has('assignments.manage') };
   const exercise = (metric,value,caption)=>el('div',{ class:'phase-metric' },
     el('span',{},metric),el('strong',{},String(value)),caption && el('small',{},caption));
-  function download(path,name) {
-    return action(name,async()=>{
+  function download(path,label,filename=label) {
+    return action(label,async()=>{
       const file = await api(path);
       const url = URL.createObjectURL(file);
       const link = el('a',{ href:url,download:'' });
       const ext = path.includes('format=pdf')?'pdf':path.includes('format=ics')?'ics':'csv';
-      link.download = name.toLowerCase().replaceAll(/[^a-z0-9]+/g,'-')+'.'+ext;
+      link.download = filename.toLowerCase().replaceAll(/[^a-z0-9]+/g,'-').replace(/^-|-$/g,'')+'.'+ext;
       document.body.append(link); link.click(); link.remove();
       window.setTimeout(()=>URL.revokeObjectURL(url),1000);
     });
@@ -40,7 +41,8 @@ export function academicsUI({ element:el,api,notice,has,field,select,action,subm
   async function workspace(path,render,prefer) {
     const { items } = await api(path);
     if (!items.length) return panel('No academic workspaces',empty('Set up a term and course offerings for your department.'));
-    const initial = items.find(i=>i.term_id===prefer) ?? items.find(i=>i.term.includes('teaching')) ?? items[0];
+    const initial = items.find(i=>i.term_id===prefer?.term_id && i.department_id===prefer.department_id)
+      ?? items.find(i=>i.term.includes('teaching')) ?? items[0];
     const control = select('Term and department','term',items.map((item,i)=>[String(i),item.term+' · '+item.department+' · '+item.campus]),
       String(items.indexOf(initial)));
     const body = el('div',{ class:'stack' });
@@ -62,14 +64,16 @@ export function academicsUI({ element:el,api,notice,has,field,select,action,subm
     await load(initial);
     return el('div',{ class:'stack' },el('div',{ class:'phase-workspace-picker' },control),body);
   }
-  function loadRows(rows) {
-    return el('div',{ class:'phase-load-list' },rows.map(row=>{
+  function loadRows(rows,candidates=new Map()) {
+    const list = el('div',{ class:'phase-load-list' });
+    function card(row) {
+      const candidate = candidates.get(row.teacher_id);
       const max = Math.max(row.limit_hours,row.total_hours,1);
       const marker = Math.round(row.limit_hours/max*100);
       const bar = el('div',{ class:'phase-meter','data-overload':String(row.overload) },
         el('meter',{ min:0,max,value:row.total_hours,'aria-label':row.name+' total workload' }),
         el('span',{ 'aria-hidden':'true',class:'phase-meter-marker','data-limit':marker }));
-      return el('article',{ class:'phase-load' },
+      return el('article',{ class:'phase-load','data-candidate':candidate ? String(candidate.valid) : null },
         el('div',{ class:'phase-line' },el('h3',{},row.name),
           el('strong',{},row.total_hours+' / '+row.limit_hours+' h'),row.overload && state('overload'),
           row.excepted && state('approved exception'),!row.active && state('inactive')),
@@ -77,9 +81,18 @@ export function academicsUI({ element:el,api,notice,has,field,select,action,subm
         el('dl',{ class:'phase-load-stat' },
           [['Teaching',row.teaching_hours],['Duties',row.other_duties_hours],['Remaining',row.remaining_hours]].map(([name,value])=>
             el('div',{},el('dt',{},name),el('dd',{},value+' h')))),
+        candidate && el('p',{ class:'phase-candidate' },`${candidate.before_hours} → ${candidate.after_hours} h with this course · ${candidate.valid?'Within approved hours':'Over approved hours'}`),
         row.unavailable?.length ? el('details',{},el('summary',{},'Availability'),
           el('ul',{},row.unavailable.map(r=>el('li',{},weekdays[r.weekday-1]+' '+duration(r)+' · '+r.absence_category)))) : null);
-    }));
+    }
+    function appendBatch(offset) {
+      list.append(...rows.slice(offset,offset+16).map(card));
+      if (offset+16<rows.length) requestAnimationFrame(()=>{
+        if (list.isConnected) appendBatch(offset+16);
+      });
+    }
+    appendBatch(0);
+    return list;
   }
   async function workload(item,query) {
     let selected = '';
@@ -87,14 +100,17 @@ export function academicsUI({ element:el,api,notice,has,field,select,action,subm
     const root = el('div',{ class:'stack' });
     const feedback = el('div',{ class:'phase-feedback','aria-live':'polite' });
     let source;
+    const candidates=new Map();
     const load = async()=>{
-      source=await api('/workload?'+query);
+      source=await api('/workload?'+query+'&include_candidates=false');
+      candidates.clear();
       draw();
     };
     function draw() {
       const open = source.offerings.filter(o=>!o.assigned_teacher_id);
       const offering = source.offerings.find(o=>o.id===selected);
-      const teachers = qualifiedOnly && offering ? source.teachers.filter(t=>t.qualified_courses.includes(offering.course_id)) : source.teachers;
+      const teachers = qualifiedOnly && offering ?
+        source.teachers.filter(t=>t.active && t.qualified_courses.includes(offering.course_id)) : source.teachers;
       const course = select('Course or group','course',[['','All courses'],...source.offerings.map(o=>[o.id,o.course+' · '+groupLabel(o)])],selected);
       course.querySelector('select').required=false;
       course.querySelector('select').addEventListener('change',event=>{ selected=event.target.value; draw(); root.querySelector('[name=course]').focus(); });
@@ -102,23 +118,49 @@ export function academicsUI({ element:el,api,notice,has,field,select,action,subm
       filter.addEventListener('change',()=>{ qualifiedOnly=filter.checked; draw(); root.querySelector('#workload-qualified')?.focus(); });
       filter.id='workload-qualified';
       const active=source.teachers.filter(t=>t.active).map(t=>t.total_hours);
-      const comparison = offering ? candidateActions(offering,source.offerings,load,feedback) :
+      filter.disabled=!offering;
+      const results=offering && el('div',{ class:'stack','aria-live':'polite' });
+      const comparison = offering ? results :
         panel('Open courses',open.length ? el('ul',{ class:'phase-quick-list' },open.map(o=>el('li',{},action(o.course+' · '+groupLabel(o),()=>{
           selected=o.id; draw(); root.querySelector('[name=course]')?.focus();
         })))) : empty('All courses in this department and term have been assigned.'));
       const exception = panel('Exceptions and requests',
         source.exceptions.length ? source.exceptions.map(row=>el('article',{ class:'phase-list-item' },
-          el('div',{ class:'phase-line' },el('strong',{},row.teacher+' · '+row.course),state(row.status==='approved' && row.ends_on<source.date?'expired':row.status)),
+          el('div',{ class:'phase-line' },el('strong',{},row.teacher+' · '+row.course),state(row.status==='approved' && row.ends_on<source.as_of?'expired':row.status)),
           text(row.starts_on+' to '+row.ends_on+' · '+row.reason),
           row.status==='pending' && has('workload.approve') && buttons(...['approved','declined'].map(decision=>action(decision==='approved'?'Approve exception':'Decline exception',
             async()=>{ await post(api,'/workload/exceptions/'+row.id+'/review',{ decision }); await load(); notice('Exception '+decision+'.'); }))))) : empty('No workload exceptions.'),
         source.requests.map(row=>el('article',{ class:'phase-list-item' },el('strong',{},row.teacher+' · '+row.category.replaceAll('_',' ')),
           text(row.reason),row.status==='open' && action('Mark reviewed',async()=>{ await post(api,'/workload/requests/'+row.id+'/review',{}); await load(); }))));
+      const bars=el('div',{ class:'stack' });
+      const drawBars=items=>bars.replaceChildren(teachers.length ?
+        loadRows(teachers,new Map(items.map(c=>[c.teacher_id,c]))) : empty('No teachers match this filter.'));
+      drawBars(candidates.get(selected) ?? []);
+      if (offering) {
+        const showCandidates=items=>{
+          drawBars(items);
+          results.replaceChildren(candidateActions({ ...offering,candidates:items },source.offerings,load,feedback));
+        };
+        const loadCandidates=async()=>{
+          results.replaceChildren(panel(offering.course,el('p',{ role:'status',class:'muted' },'Loading qualified teachers…')));
+          const board = source;
+          try {
+            const { items }=await api('/workload/offerings/'+offering.id+'/candidates?'+params({ date:board.as_of }));
+            if (source!==board) return;
+            candidates.set(offering.id,items);
+            if (root.contains(results)) showCandidates(items);
+          } catch (error) {
+            if (root.contains(results)) results.replaceChildren(panel(offering.course,text(error.message),action('Retry',loadCandidates)));
+          }
+        };
+        if (candidates.has(offering.id)) showCandidates(candidates.get(offering.id));
+        else void loadCandidates();
+      }
       root.replaceChildren(el('div',{ class:'phase-metrics' },
         exercise('Teaching staff',active.length),exercise('Open allocations',open.length),
         exercise('Highest load',active.length?Math.max(...active)+' h':'—'),exercise('Lowest load',active.length?Math.min(...active)+' h':'—')),
       el('div',{ class:'phase-toolbar' },course,el('label',{ class:'phase-checkbox' },filter,'Qualified only'),download('/workload/export?'+query,'Allocation CSV')),
-      feedback,el('div',{ class:'phase-split' },panel('Weekly load',teachers.length?loadRows(teachers):empty('No teachers match this filter.')),comparison),
+      feedback,el('div',{ class:'phase-split' },panel('Weekly load',bars),comparison),
       exception,policyControls(item,query,source.teachers,feedback));
     }
     await load();
@@ -130,8 +172,10 @@ export function academicsUI({ element:el,api,notice,has,field,select,action,subm
         el('ul',{},offering.fallback.map(label=>el('li',{},label))));
     }
     const remaining = offerings.filter(o=>o.id!==offering.id && !o.assigned_teacher_id);
-    const candidates = table(['Teacher','Current','Result','Limit'],offering.candidates.map(c=>[
-      c.name+(c.familiar?' · familiar':''),c.before_hours+' h',c.after_hours+' h',c.limit_hours+' h']));
+    const candidates = table(['Teacher','Current','With course','Approved limit'],offering.candidates.map(c=>[
+      c.name+(c.familiar?' · familiar':''),c.before_hours+' h',c.valid ? c.after_hours+' h' :
+        el('span',{ class:'phase-conflict-label' },c.after_hours+' h · over limit'),c.limit_hours+' h']),
+    { 'aria-label':'Qualified teacher workload' });
     const form = el('form',{ class:'stack' },
       select('Teacher','teacher_id',offering.candidates.map(c=>[c.teacher_id,c.name]),
         offering.candidates.find(c=>c.valid)?.teacher_id ?? offering.candidates[0].teacher_id),
@@ -218,7 +262,7 @@ export function academicsUI({ element:el,api,notice,has,field,select,action,subm
       el('table',{ class:'phase-table' },el('thead',{},el('tr',{},headers.map(label=>el('th',{ scope:'col' },label)))),
         el('tbody',{},rows.map(row=>el('tr',{},row.map(value=>el('td',{},value)))))));
   }
-  function timetableGrid(data,area,pick) {
+  function timetableGrid(data,area,pick,{ printOnly=false }={}) {
     const filtered = { section:'',teacher:'',room:'',conflicts:false };
     const related = new Set((data.findings ?? []).flatMap(f=>f.meeting_ids));
     const filterFor = (name,label,meetings,key,display)=>{
@@ -233,64 +277,106 @@ export function academicsUI({ element:el,api,notice,has,field,select,action,subm
     filter.addEventListener('change',()=>{ filtered.conflicts=filter.checked; draw(); });
     const filters = el('div',{ class:'phase-toolbar' },filterFor('section','Section',data.meetings,'section_id','section'),
       filterFor('teacher','Teacher',data.meetings,'teacher_id','teacher'),filterFor('room','Room',data.meetings,'room_id','room'),
-      (data.findings ?? []).length>0 && el('label',{ class:'phase-checkbox' },filter,'Conflicts only'));
-    const dayList = [...new Set(data.slots.map(s=>s.weekday))];
+      el('label',{ class:'phase-checkbox' },filter,'Conflicts only'));
+    const dayList = [...new Set(data.slots.map(s=>s.weekday))].sort((a,b)=>a-b);
     const starts = [...new Set(data.slots.map(s=>s.start_minute))].sort((a,b)=>a-b);
+    const cellKey = (day,start)=>day+':'+start;
+    const slots = new Map(data.slots.map(s=>[cellKey(s.weekday,s.start_minute),s]));
     const timetable=el('div',{ class:'phase-calendar' });
+    const count=el('p',{ class:'phase-result-count muted phase-no-print',role:'status' });
+    function meetingCard(m,outside=false) {
+      const conflict=related.has(m.id);
+      const card=el(pick?'button':'div',{ type:pick?'button':null,class:'phase-meeting','data-conflict':String(conflict),
+        'data-meeting-id':m.id,'aria-pressed':pick?'false':null },
+        el('strong',{},m.course),el('span',{},[outside && weekdays[m.weekday-1],groupLabel(m),duration(m)].filter(Boolean).join(' · ')),
+        el('span',{},m.teacher+' · '+m.room),
+        conflict && el('span',{ class:'phase-conflict-label' },el('span',{ 'aria-hidden':'true' },'⚠ '),'Conflict'),
+        m.locked && el('span',{},'Locked'));
+      if (pick) card.addEventListener('click',()=>{
+        timetable.querySelector('[aria-pressed="true"]')?.setAttribute('aria-pressed','false');
+        card.setAttribute('aria-pressed','true');
+        pick(m,card);
+      });
+      return card;
+    }
     function draw() {
       const matches=data.meetings.filter(m=>(!filtered.section||m.section_id===filtered.section)
         && (!filtered.teacher||m.teacher_id===filtered.teacher) && (!filtered.room||m.room_id===filtered.room)
         && (!filtered.conflicts||related.has(m.id)));
-      if (!starts.length) {
-        timetable.replaceChildren(empty('Set up teaching slots to display the timetable.'));
-        return;
-      }
+      const cells=Map.groupBy(matches,m=>cellKey(m.weekday,m.start_minute));
+      const outside=matches.filter(m=>!slots.has(cellKey(m.weekday,m.start_minute)));
       const body = starts.map(start=> el('tr',{},
         el('th',{ scope:'row' },time(start)),
-        dayList.map(day=>el('td',{},matches.filter(m=>m.weekday===day && m.start_minute===start).map(m=>{
-          const conflict=related.has(m.id);
-          const card=el(pick?'button':'div',{ type:pick?'button':null,class:'phase-meeting','data-conflict':String(conflict) },
-            el('strong',{},m.course),el('span',{},groupLabel(m)+' · '+duration(m)),el('span',{},m.teacher+' · '+m.room),
-            conflict && el('span',{ class:'phase-conflict-label' },'⚠ Conflict'),m.locked && el('span',{},'Locked'));
-          if (pick) card.addEventListener('click',()=>pick(m,card));
-          return card;
-        })))));
-      timetable.replaceChildren(...[el('div',{ class:'phase-table-scroll',tabindex:0,role:'region','aria-label':'Weekly timetable' },
-        el('table',{ class:'phase-table phase-week' },el('thead',{},el('tr',{},el('th',{ scope:'col' },'Start'),
-          dayList.map(day=>el('th',{ scope:'col' },weekdays[day-1])))),el('tbody',{},body))),
-      !matches.length && empty('No meetings match the current filters.')].filter(Boolean));
+        dayList.map(day=>{
+          const key=cellKey(day,start);
+          return el('td',{ 'data-unused':slots.has(key)?null:'true' },slots.has(key) ? cells.get(key)?.map(m=>meetingCard(m)) : null);
+        })));
+      count.textContent=`${matches.length} of ${data.meetings.length} meetings · ${matches.filter(m=>related.has(m.id)).length} with conflicts`;
+      timetable.replaceChildren(...[
+        !starts.length && empty('Set up teaching slots to display the timetable.'),
+        starts.length>0 && el('div',{ class:'phase-table-scroll',tabindex:printOnly?null:0,role:'region','aria-label':'Weekly timetable' },
+          el('table',{ class:'phase-table phase-week' },el('thead',{},el('tr',{},el('th',{ scope:'col' },'Start'),
+            dayList.map(day=>el('th',{ scope:'col' },weekdays[day-1])))),el('tbody',{},body))),
+        outside.length>0 && el('section',{ class:'phase-off-grid' },el('h3',{},'Outside configured slots'),outside.map(m=>meetingCard(m,true))),
+        !matches.length && empty(data.meetings.length ? 'No meetings match the current filters.' :
+          data.can_edit ? 'This draft is empty. Generate a timetable to place the term’s course offerings.' : 'There are no meetings in this version.')
+      ].filter(Boolean));
     }
     draw();
-    return el('div',{ class:'stack phase-print-schedule' },filters,timetable,area);
+    return el('div',{ class:'stack phase-print-schedule' },!printOnly && filters,!printOnly && count,timetable,area);
   }
   const cellLabel = m=>m ? [weekdays[m.weekday-1],duration(m),m.room,m.teacher,m.locked && 'Locked'].filter(Boolean).join(' · ') : '';
-  function meetingChanges(label,diff,unplaced=[]) {
+  function meetingChanges(label,diff,unplaced=[],open=false) {
     const pending = new Set(unplaced.map(m=>m.id));
-    return diff.length>0 && el('details',{},el('summary',{},label),
+    return diff.length>0 && el('details',{ open:open?'':null },el('summary',{},label),
       table(['Course','Before','After'],diff.map(({ before,after,id })=>[
-        (after ?? before).course,cellLabel(before) || 'New placement',
+        [(after ?? before).course,groupLabel(after ?? before)].filter(Boolean).join(' · '),cellLabel(before) || 'New placement',
         cellLabel(after) || (pending.has(id) ? 'Unplaced' : 'Removed')
       ])));
   }
-  function comparison(data) {
+  function comparison(data,items,baseId,onCompare) {
     const detail=data.comparison;
-    return panel('Version comparison',
+    const baselines=items.filter(row=>row.id!==data.id);
+    const chooser=select('Compare against','compare_to',[['','Default baseline'],
+      ...baselines.map(row=>[row.id,`Version ${row.number} · ${row.status}`])],baseId ?? '');
+    const input=chooser.querySelector('select');
+    input.required=false;
+    input.addEventListener('change',()=>onCompare(input.value));
+    return panel('Version comparison',el('div',{ class:'phase-line phase-compare-heading' },
+      text(detail.base_number===null ? `Version ${data.number} · no baseline` : `Version ${detail.base_number} → Version ${data.number}`),
+      baselines.length>0 && chooser),
       el('div',{ class:'phase-metrics' },exercise('Changed meetings',detail.changed+' / '+detail.total),
         exercise('Removed meetings',detail.removed),exercise('Hard findings',data.findings.length)),
-      detail.teacher_loads.length && table(['Teacher','Before','After','Approved limit'],detail.teacher_loads.map(t=>
-        [t.name,t.before_hours+' h',t.after_hours+' h',t.limit_hours+' h']),{ 'aria-label':'Teacher workload comparison' }),
-      meetingChanges('View meeting changes',detail.diff,data.unplaced),
+      el('div',{ class:'phase-compare-content' },
+        detail.diff.length ? meetingChanges('Meeting changes',detail.diff,data.unplaced,true) : empty('No placement changes.'),
+        detail.teacher_loads.length>0 && el('section',{ class:'stack' },el('h3',{},'Teacher hours'),
+          table(['Teacher','Before','After','Approved limit'],detail.teacher_loads.map(t=>
+            [t.name,t.before_hours+' h',t.after_hours+' h',t.limit_hours+' h']),{ 'aria-label':'Teacher workload comparison' }))),
       data.repair_diff && meetingChanges('View changes from repair source',data.repair_diff,data.unplaced));
   }
-  function exports(data,path) {
+  function openPrintPreview(data,title) {
+    const preview=el('dialog',{ class:'phase-print-copy','aria-label':'Printable timetable' });
+    preview.append(el('header',{ class:'phase-print-heading' },el('h2',{},title),
+      el('div',{ class:'phase-actions phase-no-print' },
+        action('Close print preview',()=>preview.close()),action('Print',()=>window.print(),'primary'))),
+      ...(data.starts_on ? [text(`${data.starts_on} to ${data.ends_on} · India Standard Time`)] : []),
+      timetableGrid(data,null,null,{ printOnly:true }));
+    preview.addEventListener('close',()=>preview.remove(),{ once:true });
+    document.body.append(preview);
+    preview.showModal();
+  }
+  function exports(data,path,title) {
+    const query=new URLSearchParams(path.split('?')[1]);
+    const endpoint=path.split('?')[0];
+    const exportPath=values=>endpoint+'?'+new URLSearchParams([...query,...Object.entries(values)]);
     const names=new Map(data.meetings.map(m=>[m.section_id,m.section]));
     return el('div',{ class:'phase-actions phase-no-print' },
-      ...[...names].filter(([id])=>id).map(([id,name])=>download(path+'&format=pdf&section_id='+id,name+' PDF')),
-      data.meetings.length && download(path+'&format=ics','Download ICS'),
-      data.meetings.length && action('Print timetable',()=>window.print()));
+      ...[...names].filter(([id])=>id).map(([id,name])=>download(exportPath({ format:'pdf',section_id:id }),name+' PDF',name+'-v'+data.number)),
+      data.meetings.length>0 && download(exportPath({ format:'ics' }),'Download ICS','timetable-v'+data.number),
+      data.meetings.length>0 && action('Print timetable',()=>openPrintPreview(data,title)));
   }
-  async function studio(item,query) {
-    let active=null;
+  async function studio(item,query,preferredId) {
+    let active=preferredId ?? null;
     const box=el('div',{ class:'stack' });
     const banner=el('div',{ class:'phase-feedback','aria-live':'polite' });
     let request=0;
@@ -299,7 +385,8 @@ export function academicsUI({ element:el,api,notice,has,field,select,action,subm
       const selectedRequest=++request;
       const { items }=await api('/timetables?'+query);
       if (selectedRequest!==request) return;
-      active=items.some(r=>r.id===id)?id:items[0]?.id;
+      const review=role.approve() && (items.find(r=>r.status==='submitted') ?? items.find(r=>r.status==='approved'));
+      active=items.some(r=>r.id===id)?id:(review || items[0])?.id;
       const current=items.find(r=>r.status==='published');
       const create=async()=>{
         const saved=await post(api,'/timetables',{ term_id:item.term_id,department_id:item.department_id });
@@ -341,9 +428,29 @@ export function academicsUI({ element:el,api,notice,has,field,select,action,subm
       const roster=el('div',{ class:'phase-line' },current ?
         action('Open published v'+current.number,()=>load(current.id)) : text('No published schedule'));
       const details=el('div',{ class:'phase-meeting-detail',tabindex:-1 });
-      const summary=comparison(data);
-      summary.hidden=true;
+      const summary=el('div',{ class:'phase-version-comparison',tabindex:-1 });
       const report=el('div',{ class:'phase-feedback','aria-live':'polite' });
+      let compareRequest=0;
+      const drawComparison=(comparisonData,baseId)=>{
+        summary.replaceChildren(comparison(comparisonData,items,baseId,async compareTo=>{
+          const sequence=++compareRequest;
+          summary.setAttribute('aria-busy','true');
+          try {
+            const compared=compareTo ? await api('/timetables/'+data.id+'?'+params({ compare_to:compareTo })) : data;
+            if (sequence!==compareRequest) return;
+            drawComparison(compared,compareTo);
+            summary.querySelector('select')?.focus();
+          } catch (error) {
+            if (sequence===compareRequest) {
+              summary.querySelector('select').value=baseId ?? '';
+              showError(error,report);
+            }
+          } finally {
+            if (sequence===compareRequest) summary.removeAttribute('aria-busy');
+          }
+        }));
+      };
+      drawComparison(data);
       const reportEditError=error=>{
         showError(error,report);
         if (!error.fields?.cells) return;
@@ -371,10 +478,7 @@ export function academicsUI({ element:el,api,notice,has,field,select,action,subm
           const info=await api('/timetables/runs/'+run);
           const result=info.result;
           jobStatus.replaceChildren(...[el('div',{ class:'phase-line' },state(info.status),el('strong',{},info.progress+' / '+info.total+' placed'),
-            role.edit() && ['queued','running'].includes(info.status) && action('Stop',async()=>{
-              await post(api,'/timetables/runs/'+run+'/stop',{});
-              jobStatus.querySelector('button')?.remove();
-            })),
+            role.edit() && ['queued','running'].includes(info.status) && action('Stop',()=>post(api,'/timetables/runs/'+run+'/stop',{}))),
           info.total>0 && el('progress',{ value:info.progress,max:info.total,'aria-label':'Meetings placed' }),
           result && text(`${result.hard_conflicts} conflicts · ${result.unplaced} unplaced · penalty ${result.penalty} · ${result.changed_meetings} changed · ${result.runtime_ms} ms`),
           result?.unplaced_items?.length>0 && el('details',{},el('summary',{},'View unplaced meetings'),
@@ -383,6 +487,7 @@ export function academicsUI({ element:el,api,notice,has,field,select,action,subm
             result.comparison.map(r=>[r.engine==='starter'?'Starter search':'Preference solver',String(r.hard_conflicts),String(r.unplaced),
               String(r.penalty),String(r.changed_meetings),r.runtime_ms+' ms'])),
           result?.timetable_id && action('Open solver result',()=>load(result.timetable_id)),
+          info.status==='failed' && text('The solver could not finish. Check the timetable inputs and start a new run.'),
           result?.stale_inputs && text('Inputs changed during this run. Recheck the resulting draft.')].filter(Boolean));
           attached=jobStatus.isConnected;
           if (!['queued','running','stopping'].includes(info.status)) { pending.delete(data.id); return; }
@@ -430,24 +535,46 @@ export function academicsUI({ element:el,api,notice,has,field,select,action,subm
         try {
           const saved=await post(api,'/timetables/'+data.id+'/'+name,{},data.version);
           await load(saved.id);
-          notice(name==='publish' ? `Published version ${saved.number}. ${saved.affected_students} students and ${saved.affected_teachers} teachers affected.` :
-            `Version ${saved.number} ${saved.status}. ${saved.comparison.changed} of ${saved.comparison.total} meetings changed.`);
+          if (name==='publish') {
+            notice(`Published version ${saved.number}. ${saved.affected_students} students and ${saved.affected_teachers} teachers affected. Schedule notice prepared.`);
+          } else {
+            notice(`Version ${saved.number} ${saved.status}. ${saved.hard_conflicts} hard conflicts · ${saved.comparison.changed} of ${saved.comparison.total} meetings changed.`);
+            box.querySelector('.phase-version-comparison')?.focus();
+          }
         } catch(error) { reportEditError(error); }
       };
+      summary.hidden=!['submitted','approved'].includes(data.status) && !data.repair_diff;
+      const compareControl=action('Compare versions',()=>{
+        summary.hidden=!summary.hidden;
+        compareControl.setAttribute('aria-expanded',String(!summary.hidden));
+        if (!summary.hidden) summary.focus();
+      });
+      compareControl.setAttribute('aria-expanded',String(!summary.hidden));
       const toolbar=el('div',{ class:'phase-toolbar' },switcher,roster,draft,
         action('Check timetable',async()=>{
           try { const result=await post(api,'/timetables/'+data.id+'/check',{}); await load(data.id); notice(result.hard_conflicts+' hard conflicts.'); }
           catch(error) { showError(error,report); }
         }),
-        action('Compare versions',()=>{ summary.hidden=!summary.hidden; if (!summary.hidden) summary.scrollIntoView({ block:'nearest' }); }),
+        compareControl,
         data.can_edit && has('timetable.submit') && action('Submit',()=>transition('submit'),'primary'),
-        data.status==='submitted' && role.approve() && action('Approve',()=>transition('approve'),'primary'),
-        data.status==='approved' && has('timetable.publish') && action('Publish',()=>transition('publish'),'primary'));
-      if (data.status==='submitted' || data.status==='approved' || data.repair_diff) summary.hidden=false;
+        data.can_approve && action('Approve',()=>transition('approve'),'primary'),
+        data.can_publish && action('Publish',()=>transition('publish'),'primary'));
+      const handoff=['submitted','approved'].includes(data.status) && el('aside',{ class:'phase-handoff phase-line' },
+        state(data.status),el('strong',{},data.status==='submitted'?'Ready for registrar review':'Ready to publish'),
+        el('a',{ href:reviewLink(data.id) },'Registrar comparison link'));
+      const published=data.status==='published' && el('aside',{ class:'phase-handoff phase-line' },
+        state('published'),el('strong',{},'Live timetable'),
+        has('schedule_notices.send') && action('Open schedule notices',()=>openScreen('schedule-notices')));
       const showMeeting=async(m,trigger)=>{
         const pick=el('h3',{ tabindex:-1 },m.course+' · '+groupLabel(m));
+        const findings=data.findings.filter(f=>f.meeting_ids.includes(m.id));
         details.replaceChildren(pick,text(weekdays[m.weekday-1]+' '+duration(m)+' · '+m.teacher+' · '+m.room),
-          action('Close details',()=>{ details.replaceChildren(); trigger.focus(); }));
+          findings.length>0 && el('ul',{ class:'phase-meeting-findings' },findings.map(f=>el('li',{},f.message))),
+          action('Close details',()=>{
+            details.replaceChildren();
+            trigger.setAttribute('aria-pressed','false');
+            trigger.focus();
+          }));
         pick.focus();
         if (!data.can_edit) {
           if (data.status!=='published' || !role.edit()) return;
@@ -477,7 +604,11 @@ export function academicsUI({ element:el,api,notice,has,field,select,action,subm
           catch(error) { reportEditError(error); }
         }));
         if (m.locked) return;
-        const options=await api('/timetables/'+data.id+'/meetings/'+m.id+'/options');
+        const waiting=el('p',{ role:'status',class:'muted' },'Checking alternative cells…');
+        details.append(waiting);
+        let options;
+        try { options=await api('/timetables/'+data.id+'/meetings/'+m.id+'/options'); }
+        finally { waiting.remove(); }
         if (!pick.isConnected) return;
         if (!options.items.length) { details.append(text('No conflict-free alternative cells.')); return; }
         const control=select('Alternative cell','alternative',options.items.map((o,i)=>[String(i),
@@ -497,9 +628,10 @@ export function academicsUI({ element:el,api,notice,has,field,select,action,subm
           text(cellLabel(m))))));
       const unplaced=data.unplaced.length>0 && panel('Unplaced meetings',
         el('ul',{},data.unplaced.map(m=>el('li',{},[m.course,groupLabel(m)].filter(Boolean).join(' · ')))));
-      box.replaceChildren(...[toolbar,importDraft,data.can_edit && generate,report,jobStatus,coverage,unplaced,selectedForms,summary,
+      const scheduleTitle=item.term+' · Version '+data.number;
+      box.replaceChildren(...[toolbar,handoff,published,importDraft,data.can_edit && generate,report,jobStatus,summary,coverage,unplaced,selectedForms,
         panel('Weekly timetable',timetableGrid(data,details,(m,trigger)=>void showMeeting(m,trigger).catch(error=>showError(error,report))),
-          exports(data,'/timetables/'+data.id+'/export?'))].filter(Boolean));
+          exports(data,'/timetables/'+data.id+'/export?',scheduleTitle))].filter(Boolean));
       const run=pending.get(data.id) ?? data.active_run_id;
       if (run) void refreshRun(run).catch(error=>showError(error,report));
     };
@@ -507,20 +639,25 @@ export function academicsUI({ element:el,api,notice,has,field,select,action,subm
     return el('div',{ class:'stack' },banner,box);
   }
 
-  async function personal() {
+  async function drawPersonal(root) {
     const [data,notices]=await Promise.all([api('/timetables/mine'),api('/notices/schedule/mine')]);
     const messagesByVersion=Map.groupBy(notices.items,row=>row.timetable_id);
     const schedule=data.items.length ? data.items.map(item=>panel(item.term+' · Version '+item.number,
       item.groups.length>0 && el('div',{ class:'phase-line' },item.groups.map(name=>state('Group '+name))),
       (messagesByVersion.get(item.id) ?? []).map(row=>el('aside',{ class:'schedule-portal-note' },
         el('strong',{},row.kind==='enrollment' ? 'Enrollment confirmed' : 'Timetable updated'),text(row.message))),
-      timetableGrid(item,null,null),exports(item,'/timetables/mine/export?version_id='+item.id))) :
+      timetableGrid(item,null,null),exports(item,'/timetables/mine/export?version_id='+item.id,item.term+' · Version '+item.number))) :
       [panel('Published timetable',empty('Your timetable will appear after your department publishes it.'))];
-    if (!has('availability.own.manage')) return el('div',{ class:'stack' },schedule);
+    if (!has('availability.own.manage')) {
+      root.replaceChildren(...schedule);
+      return;
+    }
     const own=await api('/workload/mine');
-    if (!own.term) return el('div',{ class:'stack' },schedule);
-    const refresh=async noticeText=>{ root.replaceChildren(...(await personal()).childNodes); notice(noticeText); };
-    const root=el('div',{ class:'stack' });
+    if (!own.term) {
+      root.replaceChildren(...schedule);
+      return;
+    }
+    const refresh=async noticeText=>{ await drawPersonal(root); notice(noticeText); };
     const request=el('form',{ class:'stack' },select('Report type','category',[['data_error','Workload data error'],['change','Timetable change']],'data_error'),
       el('label',{},'What should be reviewed?',el('textarea',{ name:'reason',minlength:5,maxlength:500,required:'' })),submitButton('Send for review'));
     submitForm(request,async()=>{ await post(api,'/workload/mine/requests',formValue(request)); await refresh('Review request recorded.'); });
@@ -535,15 +672,34 @@ export function academicsUI({ element:el,api,notice,has,field,select,action,subm
       await post(api,'/workload/mine/time-rules',{ ...result,...(Number(f.kind)?{ preference_weight:Number(f.kind) }:{ absence_category:f.kind }) });
       await refresh('Time rule saved.');
     });
-    root.append(...schedule,panel('My workload · '+own.term.name,loadRows([own.workload]),text('Actual teaching this week · '+own.actual_teaching_hours+' h'),
+    root.replaceChildren(...schedule,panel('My workload · '+own.term.name,loadRows([own.workload]),text('Actual teaching this week · '+own.actual_teaching_hours+' h'),
       table(['Course','Section','Group','Weekly hours'],own.assignments.map(a=>[a.course,a.section,a.group ?? '—',a.weekly_hours+' h']))),
     panel('Availability and preferences',own.time_rules.map(rule=>el('div',{ class:'phase-line' },
       text(weekdays[rule.weekday-1]+' '+duration(rule)+' · '+(rule.absence_category ?? 'Preference '+rule.preference_weight)),
       action('Remove time rule',async()=>{ await api('/workload/mine/time-rules/'+rule.id,{ method:'DELETE' }); await refresh('Time rule removed.'); }))),availability),
-    panel('Request a review',request,own.requests.map(r=>el('div',{ class:'phase-list-item' },state(r.status),text(r.reason),text(date(r.created_at))))));
+    panel('Request a review',request,own.requests.map(r=>el('div',{ class:'phase-list-item' },
+      el('div',{ class:'phase-line' },el('strong',{},r.category==='change'?'Timetable change':'Workload data error'),state(r.status)),
+      text(r.reason),text(date(r.created_at))))));
+  }
+  async function personal() {
+    const root=el('div',{ class:'stack' });
+    await drawPersonal(root);
     return root;
   }
 
+  async function timetable(preferredId) {
+    const preferred=preferredId && await api('/timetables/'+preferredId);
+    const work=await workspace('/timetables/workspaces',(item,query)=>studio(item,query,
+      preferred?.term_id===item.term_id && preferred.department_id===item.department_id ? preferred.id : null),preferred);
+    if (!role.approve() || preferredId) return work;
+    const { items }=await api('/timetables/review-queue');
+    if (!items.length) return work;
+    return el('div',{ class:'stack' },panel('Registrar review',
+      el('ul',{ class:'phase-review-list' },items.map(row=>el('li',{},
+        el('a',{ href:reviewLink(row.id) },`${row.term} · Version ${row.number}`),
+        text(`${row.department} · ${row.campus}`),state(row.status))))),work);
+  }
+
   return { workload:()=>workspace('/workload/workspaces',workload), 'department-dashboard':()=>workspace('/workload/workspaces',dashboard),
-    'timetable-studio':()=>workspace('/timetables/workspaces',studio),'my-timetable':personal };
+    'timetable-studio':timetable,'my-timetable':personal };
 }

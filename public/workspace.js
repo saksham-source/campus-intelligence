@@ -614,7 +614,11 @@ const loadBank = bankUI({ element,api,action,notice,field,select,submitButton,su
 const loadFeeLedger = feeLedgerUI({ element,api,action,notice,field,select,submitButton,submitForm,panel,empty,state,
   appendPages,navigate,versionOptions,currentUser:() => app.user,adjustmentControl:financeScreens.adjustmentControl });
 
-const academicScreens = academicsUI({ element,api,notice,has,field,select,action,submitForm,submitButton,panel,empty,state,date });
+const academicScreens = academicsUI({ element,api,notice,has,field,select,action,submitForm,submitButton,panel,empty,state,date,
+  openScreen(tab) {
+    history.replaceState(null,'','/#'+tab);
+    return navigate(tab,null,true);
+  } });
 const scheduleScreens = scheduleNoticesUI({ element,api,notice,has,field,select,action,submitForm,submitButton,panel,empty,state,date });
 const operationsScreens = campusOperationsUI({ element,api,notice,has,field,select,action,submitForm,submitButton,panel,empty,state,date });
 
@@ -761,12 +765,15 @@ async function showWorkspace(user) {
       element('div',{ class:'small' },user.roles.map(role => roleNames[role] ?? role).join(', ')))),logout);
   const hash = location.hash.slice(1);
   const allowedHash = current.includes(hash) || (has('users.manage') && adminTabs.includes(hash));
-  const sandboxOrder = new URLSearchParams(location.search).get('sandbox-order');
+  const search = new URLSearchParams(location.search);
+  const sandboxOrder = search.get('sandbox-order');
+  const timetable = search.get('timetable');
   if (sandboxOrder && /^[-a-f0-9]{36}$/i.test(sandboxOrder)
     && ['gateway.applicant.start','gateway.own.start','gateway.linked.start'].some(has)) {
     await navigate('payment-checkout',sandboxOrder,true);
   } else {
-    await navigate(allowedHash ? hash : current[0],null,true);
+    await navigate(allowedHash ? hash : current[0],
+      allowedHash && hash==='timetable-studio' && /^[-a-f0-9]{36}$/i.test(timetable ?? '') ? timetable : null,true);
   }
 }
 

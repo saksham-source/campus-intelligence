@@ -34,3 +34,10 @@ The publication event carries the affected student and teacher IDs. A valid enro
 The Codex browser exercised the Version 3 filter matrix, both validation findings, the repair and registrar transitions, the C1 confirmation on Version 2, and Riya's B2 on Version 4. It also verified one allowed guardian delivery and an empty portal for the other guardian. The PostgreSQL suite covers duplicate workers, withdrawal after preview, invalid input, and access boundaries. The browser file chooser did not complete the native zero-byte upload check. The browser did verify missing input, malformed JSON, and an empty candidate array.
 
 Institutional emergency contact details and photo scanning and storage use the deployed campus configuration. The seeded contact is synthetic.
+
+## Timetable and workload screen verification
+
+- The Codex browser exercised 336 section, teacher, room, and conflict-filter combinations and compared the displayed meeting IDs with the expected set in each case. Further checks covered responsive overflow, empty drafts, malformed and zero-byte imports, off-grid meeting recovery, generation progress, Stop, locks, and version comparison.
+- The 34-student fixture produced the 30-seat room finding and the teacher clash. Repair placed 64 of 64 meetings and changed two with zero hard findings. The publication comparison showed Kulkarni at 18 of 18 hours and Rao at 16 of 18. The registrar reviewed and published the repair, and the notice reached the preview queue.
+- The Section B2 student saw Version 2 during review and Version 4 after publication. The in-app print preview, Section B PDF, and ICS contained B2 and excluded B1. The downloaded ICS was also checked for CRLF line endings, folded line lengths, and scoped recurring entries. [iCalendar specification](https://www.rfc-editor.org/rfc/rfc5545.html)
+- The browser checked qualified-only filtering, proposed hours, the 20-of-18 refusal, assignment confirmation, both workload empty states, and an exception request. Consecutive teacher review submissions and availability edits updated without reloading the page.

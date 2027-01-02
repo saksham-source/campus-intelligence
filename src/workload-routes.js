@@ -49,7 +49,7 @@ function scopedTeachers(input,scope,totals) {
   return [...totals.values()].filter(t => t.campus_id === scope.campus_id && t.department_id === scope.department_id || localTeachers.has(t.teacher_id));
 }
 
-function boardData(input,scope) {
+function boardData(input,scope,{ includeCandidates = false } = {}) {
   const { department_id:departmentId } = scope;
   const offers = relevant(input,departmentId);
   const totals = workloadTotals(input,{ departmentId,meetings:input.published.find(v =>
@@ -67,7 +67,7 @@ function boardData(input,scope) {
       return { id:o.id,course_id:o.course_id,course:o.course,section:o.section,group:o.group_name,students:o.size,
         weekly_hours:hours(o.weekly_minutes),assigned_teacher_id:assigned?.teacher_id ?? null,
         assigned_teacher:assigned ? totals.get(assigned.teacher_id)?.name : null,
-        candidates:teacherCandidates(input,o),
+        ...(includeCandidates ? { candidates:teacherCandidates(input,o,totals) } : {}),
         fallback:['Guest teacher','Training','Move the course'] };
     })
   };
@@ -103,15 +103,27 @@ export function workloadRoutes(api,secure) {
   api.get('/workload/workspaces',secure(async (db,ctx) => ({ items:await academicWorkspaces(db,ctx,
     ['assignments.manage','workload.summary','timetable.check','timetable.draft']) })));
   api.get('/workload',secure(async (db,ctx,req) => {
-    const data = parse(selection,req.query);
+    const data = parse(selection.extend({ include_candidates:z.enum(['true','false']).default('true') }),req.query);
     const term = await academicTerm(db,data.term_id);
     const scope = await academicScope(db,term,data.department_id);
     requireResourcePermission(ctx,'assignments.manage',{ type:'workload',id:term.id,scope });
-    const input = await loadAcademicInput(db,term,data);
-    return { ...boardData(input,scope), exceptions:await exceptionList(db,scope,term),
+    const asOf = data.date ?? campusToday();
+    const input = await loadAcademicInput(db,term,{ date:asOf });
+    return { ...boardData(input,scope,{ includeCandidates:data.include_candidates==='true' }),as_of:asOf,exceptions:await exceptionList(db,scope,term),
       requests:(await db.query(`SELECT r.id,r.category,r.reason,r.status,u.name AS teacher FROM teacher_review_requests r
         JOIN users u ON u.id=r.teacher_id WHERE r.campus_id=$1 AND r.department_id=$2
         ORDER BY r.created_at DESC,r.id LIMIT 100`,[scope.campus_id,scope.department_id])).rows };
+  }));
+  api.get('/workload/offerings/:id/candidates',secure(async (db,ctx,req) => {
+    const id = parse(uuid,req.params.id);
+    const offering = await one(db,'SELECT * FROM academic_offerings WHERE id=$1 AND enabled',[id]);
+    if (!offering) throw missing('academic_offering',id);
+    requireResourcePermission(ctx,'assignments.manage',{ type:'academic_offering',id,scope:offering });
+    const { date } = parse(z.strictObject({ date:z.iso.date().optional() }),req.query);
+    const input = await loadAcademicInput(db,await academicTerm(db,offering.term_id),{ date });
+    const current = input.offerings.find(o=>o.id===id && o.enabled);
+    if (!current) throw missing('academic_offering',id);
+    return { items:teacherCandidates(input,current) };
   }));
   api.get('/workload/summary',secure(async (db,ctx,req) => {
     const data = parse(selection,req.query);

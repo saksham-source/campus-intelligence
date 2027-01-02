@@ -134,14 +134,20 @@ function trial(input,offering,teacherId,requested = [offering]) {
   }).get(teacherId);
 }
 
-export function teacherCandidates(input,offering) {
-  const totals = workloadTotals(input,{ departmentId:offering.department_id,
+function withinAssignmentLimit(input,offerings,teacherId,total) {
+  return total.total<=total.limit || offerings.every(o=>input.exceptions.some(e=>
+    e.teacher_id===teacherId && e.offering_id===o.id && e.approved_minutes>=total.total));
+}
+
+export function teacherCandidates(input,offering,totals) {
+  totals ??= workloadTotals(input,{ departmentId:offering.department_id,
     meetings:input.published.find(v => v.department_id === offering.department_id && v.term_id === input.term.id)?.meetings ?? [] });
   return input.teachers.filter(t => t.available && qualifies(input,t.teacher_id,offering)).map(teacher => {
     const before = totals.get(teacher.teacher_id);
     const after = trial(input,offering,teacher.teacher_id);
     return { teacher_id:teacher.teacher_id,name:teacher.name,before_hours:hours(before.total),after_hours:hours(after.total),
-      remaining_hours:hours(before.remaining),limit_hours:hours(after.limit),valid:!after.overload,
+      remaining_hours:hours(before.remaining),limit_hours:hours(after.limit),
+      valid:withinAssignmentLimit(input,[offering],teacher.teacher_id,after),
       familiar:before.work.some(id => input.offerings.some(o => o.id === id && o.section_id === offering.section_id)) };
   }).sort((a,b) => b.remaining_hours-a.remaining_hours || Number(b.familiar)-Number(a.familiar) || a.name.localeCompare(b.name));
 }
@@ -151,8 +157,7 @@ export function validateAssignment(input,offerings,teacherId) {
     throw new Problem(422,'NOT_QUALIFIED','An active teacher with an approved course qualification is required.');
   }
   const after = trial(input,offerings[0],teacherId,offerings);
-  if (after.total > after.limit && !offerings.every(o => input.exceptions.some(e =>
-    e.teacher_id === teacherId && e.offering_id === o.id && e.approved_minutes >= after.total))) {
+  if (!withinAssignmentLimit(input,offerings,teacherId,after)) {
     throw new Problem(422,'LOAD_LIMIT','This assignment exceeds the approved weekly limit.',{
       fields:{ total_hours:hours(after.total),limit_hours:hours(after.limit) }
     });

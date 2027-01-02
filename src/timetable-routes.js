@@ -3,7 +3,7 @@ import PDFDocument from 'pdfkit';
 import { audit } from './audit.js';
 import { one } from './db.js';
 import { missing, parse, Problem, reason, uuid, wantedVersion } from './errors.js';
-import { allows, requireIndependentApprover, requirePermission, requireResourcePermission } from './permissions.js';
+import { allows, requireIndependentApprover, requirePermission, requirePermissionScopes, requireResourcePermission, scopeSQL } from './permissions.js';
 import { publish } from './jobs.js';
 import { academicTerm, addDays, campusToday, hours, loadAcademicInput, lockAcademics, weekday, workloadTotals } from './academic-load.js';
 import { academicScope, academicWorkspaces } from './workload-routes.js';
@@ -17,8 +17,10 @@ const meetingPlace = {
   weekday:z.number().int().min(1).max(7),start_minute:z.number().int().min(0).max(1439),
   end_minute:z.number().int().min(1).max(1440),room_id:uuid,teacher_id:uuid
 };
-const meeting = z.strictObject({ id:meetingId,offering_id:uuid,locked:z.boolean().default(false),...meetingPlace });
-const repair = z.strictObject({ conflict_ids:z.array(z.string().min(1).max(450)).min(1).max(150),
+const orderedTimes = m=>m.end_minute>m.start_minute;
+const meeting = z.strictObject({ id:meetingId,offering_id:uuid,locked:z.boolean().default(false),...meetingPlace }).refine(orderedTimes);
+const repair = z.strictObject({ conflict_ids:z.array(z.string().min(1).max(450)).min(1).max(150)
+  .refine(ids=>new Set(ids).size===ids.length),
   allow_split_groups:z.boolean().default(false),max_changes:z.number().int().min(1).max(300),
   teacher_constraints:z.record(uuid,uuid).optional(),use_suggested_cells:z.boolean().default(false),
   placement_constraints:z.record(uuid,z.strictObject({
@@ -52,10 +54,13 @@ async function editorRow(db,ctx,req,capability,scoped=true) {
   return row;
 }
 
-async function readVersion(db,ctx,row) {
+async function readVersion(db,ctx,row,compareTo) {
   requireResourcePermission(ctx,'timetable.check',{ type:'timetable',id:row.id,scope:row });
   const term = await academicTerm(db,row.term_id);
-  const base = row.base_id ? await timetableRow(db,row.base_id) : await currentPublication(db,row.term_id,row.department_id);
+  const baseId = compareTo ?? row.base_id;
+  const base = baseId===row.id ? row : baseId && await one(db, 'SELECT * FROM timetable_versions WHERE id=$1 AND term_id=$2 AND department_id=$3',
+    [baseId,row.term_id,row.department_id]);
+  if (compareTo && !base) throw missing('timetable',compareTo);
   const input = await loadAcademicInput(db,term);
   const findings = checkTimetable(input,row.meetings,{ departmentId:row.department_id });
   const run = await one(db,`SELECT id FROM timetable_runs WHERE timetable_id=$1
@@ -63,12 +68,15 @@ async function readVersion(db,ctx,row) {
   const source = row.source_job && await one(db,`SELECT options->'original' AS meetings FROM timetable_runs
     WHERE id=$1 AND options ? 'reviewBase'`,[row.source_job]);
   const repairDiff = source && compareMeetings(displayMeetings(input,source.meetings),displayMeetings(input,row.meetings));
-  return { ...versionDetail(input,row,base?.id===row.id ? null : base),findings,
+  return { ...versionDetail(input,row,base),findings,
+    starts_on:term.starts_on,ends_on:term.ends_on,
     active_run_id:run?.id ?? null,repair_diff:repairDiff ?? null,
     repair_suggestions:input.repairCells.filter(c=>input.offerings.some(o=>o.id===c.offering_id &&
       o.department_id===row.department_id && row.meetings.some(m=>m.offering_id===o.parent_id)))
       .map(c=>displayMeetings(input,[{ ...c,end_minute:c.start_minute+input.offerings.find(o=>o.id===c.offering_id).meeting_minutes }])[0]),
-    can_edit:allows(ctx,'timetable.draft',row) && row.status==='draft' };
+    can_edit:allows(ctx,'timetable.draft',row) && row.status==='draft',
+    can_approve:row.status==='submitted' && allows(ctx,'timetable.approve',{ ...row,approver_id:ctx.actorId }),
+    can_publish:allows(ctx,'timetable.publish',row) };
 }
 
 async function enqueueSolve(db,ctx,row,input,config) {
@@ -174,6 +182,14 @@ function repairPlans(input,row,findings,data) {
 
 export function timetableRoutes(api,secure) {
   api.get('/timetables/workspaces',secure(async (db,ctx)=>({ items:await academicWorkspaces(db,ctx,['timetable.check']) })));
+  api.get('/timetables/review-queue',secure(async (db,ctx)=>{
+    const scopes = requirePermissionScopes(ctx,'timetable.check','timetable');
+    const { rows } = await db.query(`SELECT v.id,v.number,v.status,t.name AS term,d.name AS department,c.name AS campus
+      FROM timetable_versions v JOIN academic_terms t ON t.id=v.term_id JOIN departments d ON d.id=v.department_id
+      JOIN campuses c ON c.id=v.campus_id WHERE v.status IN ('submitted','approved') AND ${scopeSQL('v',1)}
+      ORDER BY (v.status='submitted') DESC,t.starts_on DESC,v.number DESC,v.id LIMIT 50`,[scopes]);
+    return { items:rows };
+  }));
   api.get('/timetables',secure(async (db,ctx,req)=>{
     const { term,scope } = await selectedWorkspace(db,ctx,parse(workspace,req.query),'timetable.check');
     const rows = (await db.query(`SELECT id,term_id,department_id,number,version,status,base_id,published_at
@@ -190,6 +206,10 @@ export function timetableRoutes(api,secure) {
     if (data.candidate && new Set(meetings.map(m=>m.id)).size!==meetings.length) {
       throw new Problem(422,'DUPLICATE_MEETING','Candidate meeting IDs must be unique.');
     }
+    const findings = checkTimetable(input,meetings,{ departmentId:scope.department_id });
+    if (data.candidate && findings.some(f=>f.code==='OFFERING_SCOPE')) {
+      throw new Problem(422,'OFFERING_SCOPE','Use course offerings from this term and department.');
+    }
     if (data.candidate && current) {
       const locked = current.meetings.filter(m=>m.locked);
       if (compareMeetings(locked,meetings.filter(m=>locked.some(l=>l.id===m.id))).length ||
@@ -198,25 +218,30 @@ export function timetableRoutes(api,secure) {
       }
     }
     const row = await insertDraft(db,scope,term,meetings,{ baseId:current?.id });
-    await storeFindings(db,row,checkTimetable(input,meetings,{ departmentId:scope.department_id }));
+    await storeFindings(db,row,findings);
     await audit(db,ctx,'timetable.draft_created','timetable',row.id);
     return { http:201,body:publicVersion(row) };
   }));
-  api.get('/timetables/mine',secure(async (db,ctx,req)=>personalTimetable(db,ctx,req)));
+  api.get('/timetables/mine',secure(async (db,ctx)=>personalTimetable(db,ctx)));
   api.get('/timetables/mine/export',secure(async (db,ctx,req)=>{
     const data = parse(z.strictObject({ format:z.enum(['pdf','ics']),version_id:uuid,section_id:uuid.optional() }),req.query);
-    return exportSchedule(await personalTimetable(db,ctx,req,data),data);
+    return exportSchedule(await personalTimetable(db,ctx,data),data);
   }));
   api.get('/timetables/runs/:id',secure(async (db,ctx,req)=>{
     const { task } = await runAccess(db,ctx,req,'timetable.check');
     return { id:task.id,status:task.status,progress:task.progress,total:task.total,result:task.result };
   }));
   api.post('/timetables/runs/:id/stop',secure(async (db,ctx,req)=>{
-    const { task } = await runAccess(db,ctx,req,'timetable.draft');
-    return await one(db,`UPDATE timetable_runs SET status=CASE status WHEN 'queued' THEN 'stopped'
-      WHEN 'running' THEN 'stopping' ELSE status END WHERE id=$1 RETURNING id,status,progress,total`,[task.id]);
+    const { task,row } = await runAccess(db,ctx,req,'timetable.draft');
+    const stopped = await one(db,`UPDATE timetable_runs SET status=CASE status WHEN 'queued' THEN 'stopped'
+      ELSE 'stopping' END WHERE id=$1 AND status IN ('queued','running') RETURNING id,status,progress,total`,[task.id]);
+    if (stopped) await audit(db,ctx,'timetable.solve_stop_requested','timetable',row.id,{ changes:{ run_id:task.id } });
+    return stopped ?? await one(db,'SELECT id,status,progress,total FROM timetable_runs WHERE id=$1',[task.id]);
   }));
-  api.get('/timetables/:id',secure(async (db,ctx,req)=>readVersion(db,ctx,await editorRow(db,ctx,req,'timetable.check'))));
+  api.get('/timetables/:id',secure(async (db,ctx,req)=>{
+    const { compare_to } = parse(z.strictObject({ compare_to:uuid.optional() }),req.query);
+    return readVersion(db,ctx,await editorRow(db,ctx,req,'timetable.check'),compare_to);
+  }));
   api.get('/timetables/:id/export',secure(async (db,ctx,req)=>{
     const row = await editorRow(db,ctx,req,'timetable.check');
     const data = parse(z.strictObject({ format:z.enum(['pdf','ics']),section_id:uuid.optional() }),req.query);
@@ -228,6 +253,7 @@ export function timetableRoutes(api,secure) {
     const input = await loadAcademicInput(db,await academicTerm(db,row.term_id));
     const findings = checkTimetable(input,row.meetings,{ departmentId:row.department_id });
     await storeFindings(db,row,findings);
+    await audit(db,ctx,'timetable.checked','timetable',row.id,{ changes:{ hard_conflicts:findings.length,revision:row.version } });
     return { hard_conflicts:findings.length,findings };
   }));
   api.post('/timetables/:id/generate',secure(async (db,ctx,req)=>{
@@ -257,7 +283,7 @@ export function timetableRoutes(api,secure) {
     const input = await loadAcademicInput(db,await academicTerm(db,row.term_id));
     const findings = checkTimetable(input,row.meetings,{ departmentId:row.department_id });
     const selected = findings.filter(f=>data.conflict_ids.includes(f.id));
-    if (selected.length!==new Set(data.conflict_ids).size) throw new Problem(409,'FINDINGS_CHANGED','Refresh the timetable findings before repairing.');
+    if (selected.length!==data.conflict_ids.length) throw new Problem(409,'FINDINGS_CHANGED','Refresh the timetable findings before repairing.');
     const [primary,...variants] = repairPlans(input,row,selected,data);
     const baseline = input.published.find(v=>v.term_id===row.term_id && v.department_id===row.department_id)?.meetings ?? [];
     return enqueueSolve(db,ctx,row,input,{ ...primary,variants,baseline,original:row.meetings,engine:'preference',
@@ -290,7 +316,7 @@ export function timetableRoutes(api,secure) {
   }));
   api.patch('/timetables/:id/meetings/:meeting',secure(async (db,ctx,req)=>{
     const id = parse(meetingId,req.params.meeting);
-    const data = parse(z.union([z.strictObject({ locked:z.boolean() }),z.strictObject(meetingPlace)]),req.body);
+    const data = parse(z.union([z.strictObject({ locked:z.boolean() }),z.strictObject(meetingPlace).refine(orderedTimes)]),req.body);
     await lockAcademics(db,ctx.organizationId);
     const row = await editorRow(db,ctx,req,'timetable.draft');
     sameVersion(req,row);
@@ -336,8 +362,11 @@ export function timetableRoutes(api,secure) {
         requester_id=CASE WHEN $2='submitted' THEN $3 ELSE requester_id END,
         approver_id=CASE WHEN $2='approved' THEN $3 ELSE approver_id END WHERE id=$1 RETURNING *`,
       [row.id,action==='submit'?'submitted':'approved',ctx.actorId,input.term.input_revision]);
-      await audit(db,ctx,'timetable.'+saved.status,'timetable',row.id);
-      return { ...publicVersion(saved),hard_conflicts:0,comparison:versionDetail(input,saved,previous).comparison };
+      const { comparison } = versionDetail(input,saved,previous);
+      await audit(db,ctx,'timetable.'+saved.status,'timetable',row.id,{ changes:{
+        hard_conflicts:0,changed_meetings:comparison.changed,removed_meetings:comparison.removed,total_meetings:comparison.total
+      } });
+      return { ...publicVersion(saved),hard_conflicts:0,comparison };
     }));
   }
   api.post('/timetables/:id/meetings/:meeting/corrections',secure(async (db,ctx,req)=>{
@@ -375,7 +404,7 @@ async function runAccess(db,ctx,req,capability) {
   return { task,row };
 }
 
-async function personalTimetable(db,ctx,req,data) {
+async function personalTimetable(db,ctx,data) {
   const isTeacher = ctx.grants.some(g=>g.role==='teacher');
   const isStudent = ctx.grants.some(g=>g.role==='student');
   if (!isTeacher && !isStudent) requirePermission(ctx,'timetable.teacher.read');
@@ -419,7 +448,7 @@ async function personalTimetable(db,ctx,req,data) {
 }
 
 const filenamePart = s => String(s).replace(/[^A-Za-z0-9]+/g,'-').replace(/^-|-$/g,'').slice(0,45).toLowerCase() || 'section';
-const icsText = s => String(s).replace(/\\/g,'\\\\').replace(/\n/g,'\\n').replace(/([,;])/g,'\\$1');
+const icsText = s => String(s).replace(/\\/g,'\\\\').replace(/\r\n?|\n/g,'\\n').replace(/([,;])/g,'\\$1');
 function foldICS(line) {
   let folded = '';
   let length=0;
